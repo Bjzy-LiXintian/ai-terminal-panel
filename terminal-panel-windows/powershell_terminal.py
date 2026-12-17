@@ -25,6 +25,7 @@ import re
 import json
 import math
 import time
+import datetime
 import shutil
 import ctypes
 import tempfile
@@ -424,6 +425,14 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_hover_close_job = None
         self._ps_relayout_job = None
         self._ps_last_layout = None
+        # 本目录同步按钮（Syncthing REST API，绿=已同步到所有电脑 / 红=有电脑未同步）
+        self._dir_sync_btn = None
+        self._dir_sync_job = None            # 轮询 after 句柄
+        self._dir_sync_fetching = False
+        self._dir_sync_seq = 0
+        self._dir_sync_result = None
+        self._dir_sync_win = None
+        self._dir_sync_detail_text = None
 
         self._ps_bg = "auto"
         self._app_theme = tk.StringVar(value="pure_black")
@@ -570,6 +579,13 @@ class PowerShellTerminalApp(tk.Tk):
         RoundedButton(bar, text="🎨 颜色", bg=ENTRY, fg=TEXT, relief=tk.FLAT,
                       font=("Microsoft YaHei UI", 8), padx=8, cursor="hand2",
                       command=self._open_color_panel).pack(side=tk.LEFT, padx=(8, 0))
+        self._dir_sync_btn = tk.Button(
+            bar, text="⇄ 本目录同步", command=self._dir_sync_show_detail,
+            bg=self._DIR_SYNC_RED, fg="white", activebackground="#c0392b",
+            activeforeground="white", relief=tk.FLAT, bd=0,
+            font=("Microsoft YaHei UI", 8, "bold"), padx=10, pady=2,
+            cursor="hand2")
+        self._dir_sync_btn.pack(side=tk.LEFT, padx=(12, 0))
         self._ps_bg_var = tk.StringVar(value=getattr(self, "_ps_bg", "auto"))
         self._ps_bg_btn = RoundedButton(
             bar, text="🎨 背景", bg=ENTRY, fg="white", relief=tk.FLAT,
@@ -626,6 +642,354 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_light_schedule()
         self._ps_buffer_guard_schedule()
         self.after(300, lambda: self._ps_start(0))
+        self._dir_sync_start()
+
+    # ── 本目录同步按钮（Syncthing REST API）──
+    #  判定对象：本程序所在目录（_app_dir）→ 找到包含它的 Syncthing 共享文件夹，
+    #  检查本机与所有参与电脑（忽略名称含 mac/苹果 的设备）是否都已同步完成。
+    #  按钮颜色：绿=全部电脑已同步；红=至少一台电脑未同步（含检测不到 Syncthing）。
+    #  点击按钮：弹出详情，明确列出哪台电脑没有同步过去及原因。
+    _DIR_SYNC_POLL_MS = 4000
+    _DIR_SYNC_IGNORE_HINTS = ("mac", "苹果", "macbook", "imac", "ipad", "iphone")
+    _DIR_SYNC_GREEN = "#2ecc71"
+    _DIR_SYNC_RED = "#e74c3c"
+    _DIR_SYNC_ACTIVE = {"ok": "#27ae60", "bad": "#c0392b"}
+
+    def _dir_sync_start(self):
+        self._dir_sync_refresh()
+        self._dir_sync_schedule()
+
+    def _dir_sync_schedule(self):
+        try:
+            if getattr(self, "_dir_sync_job", None):
+                try:
+                    self.after_cancel(self._dir_sync_job)
+                except Exception:
+                    pass
+            self._dir_sync_job = self.after(self._DIR_SYNC_POLL_MS,
+                                            self._dir_sync_tick)
+        except Exception:
+            self._dir_sync_job = None
+
+    def _dir_sync_tick(self):
+        self._dir_sync_job = None
+        try:
+            self._dir_sync_refresh()
+        except Exception:
+            pass
+        self._dir_sync_schedule()
+
+    def _dir_sync_refresh(self):
+        if getattr(self, "_dir_sync_fetching", False):
+            return
+        self._dir_sync_seq = getattr(self, "_dir_sync_seq", 0) + 1
+        seq = self._dir_sync_seq
+        self._dir_sync_fetching = True
+
+        def worker():
+            try:
+                res = self._dir_sync_collect()
+            except Exception as e:
+                res = {"ok": False, "summary": "同步检测异常",
+                       "detail": f"同步检测异常：{type(e).__name__}: {e}"}
+            try:
+                self.after(0, lambda: self._dir_sync_apply(seq, res))
+            except Exception:
+                self._dir_sync_fetching = False
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            self._dir_sync_fetching = False
+
+    def _dir_sync_config_path(self):
+        cands = []
+        home = os.path.expanduser("~")
+        if os.name == "nt":
+            for env in ("LOCALAPPDATA", "APPDATA"):
+                base = os.environ.get(env)
+                if base:
+                    cands += [
+                        os.path.join(base, "Syncthing", "config.xml"),
+                        os.path.join(base, "syncthing", "config.xml"),
+                    ]
+            cands += [
+                os.path.join(home, ".config", "syncthing", "config.xml"),
+                os.path.join(home, ".local", "state", "syncthing", "config.xml"),
+            ]
+        else:
+            cands += [
+                os.path.join(home, ".local", "state", "syncthing", "config.xml"),
+                os.path.join(home, ".config", "syncthing", "config.xml"),
+            ]
+        for p in cands:
+            try:
+                if p and os.path.isfile(p):
+                    return p
+            except Exception:
+                pass
+        return None
+
+    def _dir_sync_collect(self):
+        """查询本程序所在目录在 Syncthing 中是否已同步到所有参与电脑。"""
+        import urllib.parse
+        import urllib.request
+        import xml.etree.ElementTree as ET
+
+        now = datetime.datetime.now().strftime("%H:%M:%S")
+        app_dir = os.path.realpath(_app_dir())
+        head = [f"🕒 检查时间：{now}",
+                f"📂 本程序目录：{app_dir}"]
+        path = self._dir_sync_config_path()
+        if not path:
+            return {"ok": False, "summary": "未检测到 Syncthing",
+                    "detail": "\n".join(head + [
+                        "",
+                        "❌ 未检测到 Syncthing 配置（config.xml）",
+                        "请确认本机已安装并运行 Syncthing。"])}
+        try:
+            root = ET.parse(path).getroot()
+        except Exception as e:
+            return {"ok": False, "summary": "Syncthing 配置读取失败",
+                    "detail": "\n".join(head + [
+                        "", f"❌ 读取 Syncthing 配置失败：{e}"])}
+        gui = root.find("gui")
+        addr = (gui.findtext("address") if gui is not None else "") or "127.0.0.1:8384"
+        api_key = (gui.findtext("apikey") if gui is not None else "") or ""
+        if not api_key:
+            return {"ok": False, "summary": "Syncthing API Key 缺失",
+                    "detail": "\n".join(head + [
+                        "", "❌ Syncthing 配置中缺少 API Key。"])}
+        if "://" not in addr:
+            addr = "http://" + addr
+        addr = (addr.replace("0.0.0.0", "127.0.0.1")
+                    .replace("[::]", "127.0.0.1").rstrip("/"))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def api(sub):
+            req = urllib.request.Request(addr + sub,
+                                         headers={"X-API-Key": api_key})
+            with opener.open(req, timeout=2.0) as r:
+                return json.loads(r.read().decode("utf-8", "ignore"))
+
+        # 找到包含本程序目录的共享文件夹（最长路径优先）
+        folder = None
+        folder_real = ""
+        for f in root.findall("folder"):
+            fp = f.get("path") or ""
+            if not fp:
+                continue
+            try:
+                fr = os.path.realpath(os.path.expanduser(fp))
+            except Exception:
+                continue
+            if app_dir == fr or app_dir.startswith(fr.rstrip(os.sep) + os.sep):
+                if len(fr) >= len(folder_real):
+                    folder, folder_real = f, fr
+        if folder is None:
+            return {"ok": False, "summary": "本目录不在共享文件夹内",
+                    "detail": "\n".join(head + [
+                        "",
+                        "❌ 本程序目录不属于任何 Syncthing 共享文件夹，",
+                        "   因此不会自动同步到其他电脑。"])}
+        fid = folder.get("id") or ""
+        label = folder.get("label") or fid
+        f_paused = str(folder.get("paused", "")).lower() in ("true", "1")
+        head.append(f"📁 共享文件夹：{label}（{fid}）")
+
+        try:
+            sys_st = api("/rest/system/status")
+            conns = (api("/rest/system/connections") or {}).get("connections") or {}
+        except Exception as e:
+            return {"ok": False, "summary": "Syncthing API 不可达",
+                    "detail": "\n".join(head + [
+                        "", f"❌ 无法连接本机 Syncthing（{addr}）：{e}",
+                        "请确认 Syncthing 正在运行。"])}
+        my_id = sys_st.get("myID", "")
+        dev_names = {}
+        for d in root.findall("device"):
+            did = d.get("id") or ""
+            if did:
+                dev_names[did] = d.get("name") or did[:10]
+        self_name = dev_names.get(my_id, "本机")
+        shared_ids = {e.get("id") for e in folder.findall("device") if e.get("id")}
+        targets = {}
+        for did, name in dev_names.items():
+            if did == my_id or did not in shared_ids:
+                continue
+            if any(h in name.lower() for h in self._DIR_SYNC_IGNORE_HINTS):
+                continue
+            targets[did] = name
+
+        bad = []      # [(name, reason)]
+        rows = []     # 逐机结果文本
+
+        # 本机状态
+        local_ok = False
+        if f_paused:
+            local_reason = "共享文件夹已暂停"
+        else:
+            try:
+                st = api("/rest/db/status?folder=" + urllib.parse.quote(fid))
+                state = str(st.get("state") or "?")
+                local_err = (int(st.get("errors") or 0)
+                             + int(st.get("pullErrors") or 0))
+                need_total = st.get("needTotalItems")
+                if need_total is None:
+                    need_total = sum(int(st.get(k) or 0) for k in (
+                        "needFiles", "needDirectories", "needSymlinks", "needDeletes"))
+                need_total = int(need_total or 0)
+                local_ok = (state == "idle" and local_err == 0 and need_total == 0)
+                if local_ok:
+                    local_reason = ""
+                else:
+                    bits = []
+                    if state != "idle":
+                        bits.append(f"状态 {state}")
+                    if need_total:
+                        bits.append(f"待处理 {need_total} 项")
+                    if local_err:
+                        bits.append(f"错误 {local_err}")
+                    local_reason = "、".join(bits) or "未完成"
+            except Exception as e:
+                local_reason = f"读取本地状态失败（{e}）"
+        if local_ok:
+            rows.append(f"🏠 本机 {self_name}：✅ 已同步")
+        else:
+            bad.append((f"本机 {self_name}", local_reason))
+            rows.append(f"🏠 本机 {self_name}：❌ 未同步（{local_reason}）")
+
+        # 其它电脑
+        if not targets:
+            rows.append("💻 （除 Mac 外没有共享此文件夹的其他电脑）")
+        for did, name in targets.items():
+            c = conns.get(did) or {}
+            connected = bool(c.get("connected"))
+            dev_paused = bool(c.get("paused"))
+            ok_peer = False
+            if dev_paused:
+                reason = "Syncthing 中已暂停"
+            elif not connected:
+                reason = "离线（未连接，无法确认完成）"
+            else:
+                try:
+                    comp = api(
+                        "/rest/db/completion?folder="
+                        + urllib.parse.quote(fid)
+                        + "&device=" + urllib.parse.quote(did))
+                    need = int(comp.get("needItems") or 0)
+                    need_del = int(comp.get("needDeletes") or 0)
+                    pct = float(comp.get("completion") or 0)
+                    ok_peer = (need == 0 and need_del == 0 and pct >= 99.999)
+                    if ok_peer:
+                        reason = ""
+                    else:
+                        reason = f"{pct:.2f}%"
+                        extra = []
+                        if need:
+                            extra.append(f"待 {need} 项")
+                        if need_del:
+                            extra.append(f"待删除 {need_del} 项")
+                        if extra:
+                            reason += "，" + "、".join(extra)
+                except Exception as e:
+                    reason = f"读取同步进度失败（{e}）"
+            if ok_peer:
+                rows.append(f"💻 {name}：✅ 已同步 100%")
+            else:
+                bad.append((name, reason))
+                rows.append(f"💻 {name}：❌ 未同步（{reason}）")
+
+        lines = list(head)
+        lines.append("")
+        if not bad:
+            lines.append(f"✅ 本程序目录已同步到全部 {len(targets) + 1} 台电脑")
+        else:
+            lines.append(f"❌ 以下 {len(bad)} 台电脑尚未同步过去：")
+            for nm, rs in bad:
+                lines.append(f"   • {nm} — {rs}")
+        lines.append("")
+        lines.append("── 各电脑状态 ──")
+        lines.extend(rows)
+        ok = not bad
+        if ok:
+            summary = f"已同步到全部 {len(targets) + 1} 台电脑"
+        else:
+            names = "、".join(nm for nm, _ in bad)
+            summary = f"未同步：{names}"
+        return {"ok": ok, "summary": summary, "detail": "\n".join(lines)}
+
+    def _dir_sync_apply(self, seq, res):
+        self._dir_sync_fetching = False
+        if seq != getattr(self, "_dir_sync_seq", 0):
+            return
+        self._dir_sync_result = res
+        ok = bool(res.get("ok"))
+        color = self._DIR_SYNC_GREEN if ok else self._DIR_SYNC_RED
+        active = self._DIR_SYNC_ACTIVE["ok" if ok else "bad"]
+        btn = getattr(self, "_dir_sync_btn", None)
+        if btn is not None:
+            try:
+                btn.config(bg=color, activebackground=active)
+            except Exception:
+                pass
+        self._dir_sync_update_popup(res)
+
+    def _dir_sync_update_popup(self, res=None):
+        txt = getattr(self, "_dir_sync_detail_text", None)
+        win = getattr(self, "_dir_sync_win", None)
+        if txt is None or win is None:
+            return
+        try:
+            if not win.winfo_exists():
+                return
+            res = res or getattr(self, "_dir_sync_result", None)
+            content = (res.get("detail") if res else None) or "检测中…"
+            txt.config(state=tk.NORMAL)
+            txt.delete("1.0", tk.END)
+            txt.insert("1.0", content)
+            txt.config(state=tk.DISABLED)
+        except Exception:
+            pass
+
+    def _dir_sync_show_detail(self, event=None):
+        self._dir_sync_refresh()
+        win = getattr(self, "_dir_sync_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                    self._dir_sync_update_popup()
+                    return
+            except Exception:
+                pass
+        win = tk.Toplevel(self)
+        win.title("本目录同步状态")
+        win.configure(bg=BG)
+        win.transient(self)
+        win.geometry("620x460")
+        self._dir_sync_win = win
+        top = tk.Frame(win, bg=BG)
+        top.pack(fill=tk.X, padx=12, pady=(10, 4))
+        tk.Label(top, text="⇄ 本程序目录同步状态", bg=BG, fg=TEXT,
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        RoundedButton(top, text="刷新", bg=ACCENT, fg="white", relief=tk.FLAT,
+                      font=("Microsoft YaHei UI", 8), padx=10, cursor="hand2",
+                      command=lambda: self._dir_sync_refresh()).pack(side=tk.RIGHT)
+        body = tk.Frame(win, bg=CARD)
+        body.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+        txt = tk.Text(body, bg=CARD, fg=TEXT, relief=tk.FLAT,
+                      font=("Microsoft YaHei UI", 9), wrap=tk.WORD,
+                      padx=8, pady=8, insertwidth=0)
+        sb = SlimScrollbar(body, orient=tk.VERTICAL, command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        txt.config(state=tk.DISABLED)
+        self._dir_sync_detail_text = txt
+        self._dir_sync_update_popup()
 
 
     # ════════════════════════════════════════════════════════════════
@@ -3458,6 +3822,13 @@ except Exception:
             except Exception:
                 pass
             self._ps_buffer_guard_job = None
+        sjob = getattr(self, "_dir_sync_job", None)
+        if sjob:
+            try:
+                self.after_cancel(sjob)
+            except Exception:
+                pass
+            self._dir_sync_job = None
         for idx in range(len(self._ps_terminals)):
             self._ps_cleanup_terminal(idx, silent=silent)
 

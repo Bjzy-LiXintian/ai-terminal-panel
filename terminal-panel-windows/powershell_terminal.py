@@ -1,0 +1,3475 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+独立版 🖥 PowerShell 终端（Windows）
+
+从 excel_pdf_sync.py 的「🖥 PowerShell」页签中独立抽出的单程序：
+  - 最多 12 个终端同屏平铺（自适应网格），每个终端用 conhost.exe 包一层把
+    经典 PowerShell 控制台窗口 SetParent 嵌进 tkinter Frame
+  - 每终端：AI 工具按钮（Claude / CodeBuddy / Codex / OpenCode）+ >_ 终端
+  - 每终端子项目路径（双击路径 → 在该终端直达运行 claude，可选 Windows Terminal）
+  - 每终端状态灯（手动循环/右键；Claude Code hooks 自动同步：工作=绿红闪/完成=绿/需处理=红）
+  - 每终端常用文本片段（ps_snippets/终端N/*.txt，hover 浮层双击粘贴，片段编辑窗）
+  - 每终端备注、自定义名称、背景色、字号自动/固定、字体、目标列数设置
+  - Ctrl+V / Shift+Insert 低层键盘钩子全局粘贴进当前持焦点终端；📋 粘贴按钮
+  - 配置持久化在同目录 config.json
+
+依赖：pip install -r requirements.txt   （Pillow；tkinter 随 Python 安装）
+运行：python powershell_terminal.py
+仅支持 Windows。
+"""
+
+import os
+import sys
+import re
+import json
+import math
+import time
+import shutil
+import ctypes
+import tempfile
+import threading
+import subprocess
+from ctypes import wintypes
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk, colorchooser, simpledialog
+from PIL import Image, ImageTk, ImageDraw
+
+import ui_theme
+from ui_theme import (BASE_THEMES, derive_secondary_colors,
+                      _lighten_color, _darken_color, _hex_to_rgb, _rgb_to_hex)
+from widgets import RoundedButton, SlimScrollbar
+
+# ── 颜色常量（启动时按 config 中 app_theme 应用主题）──
+BG      = "#0f1117"
+PANEL   = "#171a26"
+CARD    = "#1e2230"
+ENTRY   = "#262b3d"
+BORDER  = "#171a26"
+ACCENT  = "#7c6cf0"
+GREEN   = "#2dd4a8"
+TEXT    = "#e9eaf5"
+DIM     = "#8d92ab"
+CANVAS  = "#0a0b12"
+
+def _app_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+def _apply_theme_to_globals(palette):
+    """把主题色同步到模块级颜色常量 + ui_theme + widgets。"""
+    g = globals()
+    for k in ("BG", "PANEL", "CARD", "ENTRY", "BORDER", "ACCENT", "GREEN", "TEXT", "DIM", "CANVAS"):
+        if k in palette:
+            g[k] = palette[k]
+    try:
+        ui_theme.set_active(palette)
+    except Exception:
+        pass
+    try:
+        import widgets as _w
+        for k in ("BG", "PANEL", "CARD", "ENTRY", "BORDER", "ACCENT", "GREEN", "TEXT", "DIM", "CANVAS"):
+            if k in palette:
+                setattr(_w, k, palette[k])
+    except Exception:
+        pass
+
+# ════════════════════════════════════════════════════════════════
+# Win32 结构体（PowerShell 终端用）
+# ════════════════════════════════════════════════════════════════
+class _MSG(ctypes.Structure):
+    _fields_ = [
+        ("hWnd", wintypes.HWND), ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM), ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD), ("pt_x", ctypes.c_long), ("pt_y", ctypes.c_long),
+    ]
+
+# ── ConPTY 伪控制台相关结构体（PowerShell 终端页签用）──
+class _PS_COORD(ctypes.Structure):
+    _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+
+class _SMALL_RECT(ctypes.Structure):
+    _fields_ = [("Left", ctypes.c_short), ("Top", ctypes.c_short),
+                ("Right", ctypes.c_short), ("Bottom", ctypes.c_short)]
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    """winuser.h GUITHREADINFO（GetGUIThreadInfo 用）。
+
+    必须定义在模块级：若在函数内定义，ctypes 会为每次调用创建新的类型对象，
+    已设置的 argtypes（POINTER(旧类型)）和 byref(新类型) 不匹配，报
+    「expected LP__GUITHREADINFO instead of pointer to _GUITHREADINFO」。
+    """
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT)]
+
+
+class _CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
+    _fields_ = [("dwSize", _PS_COORD), ("dwCursorPosition", _PS_COORD),
+                ("wAttributes", wintypes.WORD), ("srWindow", _SMALL_RECT),
+                ("dwMaximumWindowSize", _PS_COORD)]
+
+
+class _COLORREF(ctypes.Structure):
+    """COLORREF（0x00bbggrr 字节序）。"""
+    _fields_ = [("R", wintypes.BYTE), ("G", wintypes.BYTE),
+                ("B", wintypes.BYTE), ("_pad", wintypes.BYTE)]
+
+
+class _CONSOLE_SCREEN_BUFFER_INFOEX(ctypes.Structure):
+    """扩展控制台信息：含 16 色 ColorTable，用于自定义背景/前景色。"""
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("dwSize", _PS_COORD),
+        ("dwCursorPosition", _PS_COORD),
+        ("wAttributes", wintypes.WORD),
+        ("srWindow", _SMALL_RECT),
+        ("dwMaximumWindowSize", _PS_COORD),
+        ("wPopupAttributes", wintypes.WORD),
+        ("bFullscreenSupported", wintypes.BOOL),
+        ("ColorTable", _COLORREF * 16),
+    ]
+
+
+class _PS_HPCON(ctypes.c_void_p):
+    pass
+
+
+class _PS_SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL)]
+
+
+class _PS_STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD), ("lpReserved", ctypes.c_wchar_p),
+        ("lpDesktop", ctypes.c_wchar_p), ("lpTitle", ctypes.c_wchar_p),
+        ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD), ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.POINTER(ctypes.c_ubyte)),
+        ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class _PS_STARTUPINFOEXW(ctypes.Structure):
+    _fields_ = [("StartupInfo", _PS_STARTUPINFOW),
+                ("lpAttributeList", ctypes.c_void_p)]
+
+
+class _PS_PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+
+# ── PowerShell 终端：控制台字体 / 输入注入 / 键盘钩子 结构体 ──
+class _CONSOLE_FONT_INFOEX(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong), ("nFont", wintypes.DWORD),
+                ("dwFontSize", _PS_COORD), ("FontFamily", wintypes.UINT),
+                ("FontWeight", wintypes.UINT), ("FaceName", wintypes.WCHAR * 32)]
+
+
+class _KEY_EVENT_RECORD(ctypes.Structure):
+    _fields_ = [("bKeyDown", wintypes.BOOL), ("wRepeatCount", wintypes.WORD),
+                ("wVirtualKeyCode", wintypes.WORD), ("wVirtualScanCode", wintypes.WORD),
+                ("UnicodeChar", wintypes.WCHAR), ("dwControlKeyState", wintypes.DWORD)]
+
+
+class _INPUT_RECORD(ctypes.Structure):
+    _fields_ = [("EventType", wintypes.WORD), ("KeyEvent", _KEY_EVENT_RECORD)]
+
+
+class _KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    """GUI 线程焦点信息（GetGUIThreadInfo 用，定位当前持焦点的终端）。"""
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("hwndActive", wintypes.HWND), ("hwndFocus", wintypes.HWND),
+                ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
+                ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND),
+                ("rcCaret", wintypes.RECT)]
+
+# ════════════════════════════════════════════════════════════════
+# AI 工具小图标
+# ════════════════════════════════════════════════════════════════
+def _make_agent_icon(kind, size=20):
+    """生成 AI 工具小图标（透明底、4x 超采样后缩小）：claude/codebuddy/codex/opencode。"""
+    import math
+    img = Image.new("RGBA", (max(64, size * 4),) * 2, (0, 0, 0, 0))
+    S = img.width
+    d = ImageDraw.Draw(img)
+    cx = cy = S / 2
+    if kind == "claude":
+        c = (217, 119, 87, 255)   # Claude 橙：星芒
+        for i in range(10):
+            ang = -math.pi / 2 + i * (2 * math.pi / 10)
+            r1 = S * (0.14 if i % 2 == 0 else 0.10)
+            r2 = S * (0.45 if i % 2 == 0 else 0.36)
+            w = max(2, int(S * (0.085 if i % 2 == 0 else 0.07)))
+            d.line([(cx + math.cos(ang) * r1, cy + math.sin(ang) * r1),
+                    (cx + math.cos(ang) * r2, cy + math.sin(ang) * r2)],
+                   fill=c, width=w)
+        d.ellipse([cx - S * .09, cy - S * .09, cx + S * .09, cy + S * .09], fill=c)
+    elif kind == "codebuddy":
+        g = (45, 212, 168, 255)   # 青绿：小机器人
+        dark = (15, 17, 23, 255)
+        d.line([(cx, S * .22), (cx, S * .34)], fill=g, width=max(2, int(S * .07)))
+        d.ellipse([cx - S * .075, S * .05, cx + S * .075, S * .20], fill=g)
+        d.rounded_rectangle([S * .15, S * .30, S * .85, S * .86], radius=S * .20, fill=g)
+        d.ellipse([S * .29, S * .46, S * .42, S * .61], fill=dark)
+        d.ellipse([S * .58, S * .46, S * .71, S * .61], fill=dark)
+        d.arc([S * .32, S * .54, S * .68, S * .78], start=20, end=160, fill=dark,
+              width=max(2, int(S * .055)))
+    elif kind == "codex":
+        c = (233, 234, 245, 255)   # 白色：六环结（OpenAI 风格）
+        r_ring, r_orb = S * 0.16, S * 0.19
+        w = max(2, int(S * 0.065))
+        for i in range(6):
+            ang = -math.pi / 2 + i * math.pi / 3
+            ox = cx + math.cos(ang) * r_ring
+            oy = cy + math.sin(ang) * r_ring
+            d.ellipse([ox - r_orb, oy - r_orb, ox + r_orb, oy + r_orb],
+                      outline=c, width=w)
+    elif kind == "opencode":
+        c = (245, 158, 11, 255)   # 琥珀：</> 代码符号
+        w = max(2, int(S * 0.085))
+        d.line([(S * .34, S * .30), (S * .17, S * .50), (S * .34, S * .70)],
+               fill=c, width=w, joint="curve")
+        d.line([(S * .66, S * .30), (S * .83, S * .50), (S * .66, S * .70)],
+               fill=c, width=w, joint="curve")
+        d.line([(S * .57, S * .24), (S * .43, S * .76)], fill=c, width=w)
+    return img.resize((size, size), Image.LANCZOS)
+
+# ════════════════════════════════════════════════════════════════
+# Win32 user32 句柄签名配置（64 位安全）
+# ════════════════════════════════════════════════════════════════
+def _get_user32():
+    """配置64位安全的窗口API签名并返回user32。"""
+    user32 = ctypes.windll.user32
+    if getattr(user32, "_excel_pdf_sync_configured", False):
+        return user32
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+    user32.SetParent.restype = wintypes.HWND
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowLongW.argtypes = [
+        wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.SetFocus.argtypes = [wintypes.HWND]
+    user32.SetFocus.restype = wintypes.HWND
+    user32.GetFocus.restype = wintypes.HWND
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.GetWindowRect.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetClientRect.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.MoveWindow.argtypes = [
+        wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.BOOL]
+    user32.PostMessageW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    user32.InvalidateRect.argtypes = [
+        wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
+    user32.InvalidateRect.restype = wintypes.BOOL
+    user32.UpdateWindow.argtypes = [wintypes.HWND]
+    user32.UpdateWindow.restype = wintypes.BOOL
+    user32.keybd_event.argtypes = [
+        wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, wintypes.ULONG]
+    user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+    user32.VkKeyScanW.restype = ctypes.c_short
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    # ── 全局快捷键相关 ──
+    user32.RegisterHotKey.argtypes = [
+        wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+    user32.RegisterHotKey.restype = wintypes.BOOL
+    user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wintypes.BOOL
+    user32.PeekMessageW.argtypes = [
+        ctypes.POINTER(_MSG), wintypes.HWND,
+        wintypes.UINT, wintypes.UINT, wintypes.UINT]
+    user32.PeekMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(_MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(_MSG)]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    # WH_GETMESSAGE 键盘钩子：64位下必须显式声明指针宽度的参数类型
+    user32.SetWindowsHookExW.argtypes = [
+        ctypes.c_int, ctypes.c_void_p, wintypes.HINSTANCE, wintypes.DWORD]
+    user32.SetWindowsHookExW.restype = wintypes.HHOOK
+    user32.CallNextHookEx.argtypes = [
+        wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallNextHookEx.restype = ctypes.c_longlong
+    # ── PowerShell 终端：焦点判断 / 键盘钩子相关 ──
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetGUIThreadInfo.argtypes = [
+        wintypes.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+    user32.GetGUIThreadInfo.restype = wintypes.BOOL
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = ctypes.c_short
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.GetMessageW.argtypes = [
+        ctypes.POINTER(_MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = ctypes.c_int
+    user32.PostThreadMessageW.argtypes = [
+        wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostThreadMessageW.restype = wintypes.BOOL
+    user32._excel_pdf_sync_configured = True
+    return user32
+
+# ════════════════════════════════════════════════════════════════
+# 全局快捷键 - 任何时候按下都能隐藏/恢复主窗口
+# ════════════════════════════════════════════════════════════════
+
+
+
+class _FakeNotebook:
+    """单页签替身：让原 _ps_* 代码里的页签可见性判断始终成立。"""
+    def __init__(self, tab):
+        self._tab = tab
+
+    def select(self):
+        return str(self._tab)
+
+    def tab(self, which, opt=None):
+        if opt == "text":
+            return "🖥 PowerShell"
+        return ""
+
+
+class PowerShellTerminalApp(tk.Tk):
+    """独立窗口：只承载 PowerShell 终端页签。"""
+
+    _get_user32 = staticmethod(_get_user32)
+
+    def __init__(self):
+        super().__init__()
+        self.title("🖥 PowerShell 终端")
+        self.geometry("1500x900")
+        self.minsize(900, 600)
+
+        self._config_file = os.path.join(_app_dir(), "config.json")
+        # ── 状态（与原程序初始化一致）──
+        self._ps_count = 1
+        self._ps_active = 0
+        self._ps_terminals = []
+        self._ps_term_btns = {}
+        self._ps_count_btns = {}
+        self._ps_tab_built = False
+        self._ps_watchdog_active = False
+        self._ps_watchdog_id = None
+        self._ps_tab_active = True
+        self._ps_hook_alive = False
+        self._ps_hook_handle = None
+        self._ps_hook_thread_id = None
+        self._ps_toplevel_hwnd = None
+        self._ps_paste_requested = False
+        self._ps_snippets = [[] for _ in range(12)]
+        self._ps_notes = [""] * 12
+        self._ps_names = [""] * 12
+        self._ps_paths = [""] * 12
+        self._ps_light_states = [""] * 12
+        self._ps_light_phase = False
+        self._ps_light_job = None
+        self._ps_bg = "auto"
+        self._ps_font_mode = "auto"
+        self._ps_font_size = 14
+        self._ps_target_cols = 0
+        self._ps_font_face = ""
+        self._ps_claude_in_wt = False
+        self._ps_settings_win = None
+        self._ps_snippet_btns = {}
+        self._ps_snippet_win = None
+        self._ps_snippet_open = False
+        self._ps_hover_popup = None
+        self._ps_hover_popup_idx = None
+        self._ps_hover_job = None
+        self._ps_hover_close_job = None
+        self._ps_relayout_job = None
+        self._ps_last_layout = None
+
+        self._ps_bg = "auto"
+        self._app_theme = tk.StringVar(value="pure_black")
+        self._app_themes = dict(BASE_THEMES)
+        self._load_config()
+        palette = self._app_themes.get(self._app_theme.get()) or self._app_themes["pure_black"]
+        self._active_app_palette = dict(palette)
+        self._color_panel_win = None
+        self._color_preset_btns = {}
+        self._color_swatches = {}
+        self._color_hexvars = {}
+        _apply_theme_to_globals(palette)
+        self.configure(bg=BG)
+
+        self._tab_ps = tk.Frame(self, bg=BG)
+        self._tab_ps.pack(fill=tk.BOTH, expand=True)
+        self._notebook = _FakeNotebook(self._tab_ps)
+        self._ps_tab_built = True
+        self._ps_tab_active = True
+        self._build_ps_tab(self._tab_ps)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_close(self):
+        try:
+            self._ps_cleanup(silent=True)
+        except Exception:
+            pass
+        try:
+            self._save_config()
+        except Exception:
+            pass
+        self.destroy()
+
+    # ── 配置读写（仅 PowerShell 终端相关键）──
+
+    def _load_config(self):
+        try:
+            with open(self._config_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        custom = self._normalize_palette(data.get("app_theme_custom"), name="自定义")
+        if custom:
+            self._app_themes["custom"] = custom
+        theme = data.get("app_theme")
+        if isinstance(theme, str) and theme in self._app_themes:
+            self._app_theme.set(theme)
+        ps_count = data.get("powershell_terminal_count", 1)
+        if isinstance(ps_count, int) and 1 <= ps_count <= 12:
+            self._ps_count = ps_count
+        ps_notes = data.get("powershell_terminal_notes", [])
+        if isinstance(ps_notes, list):
+            for i, v in enumerate(ps_notes[:12]):
+                if isinstance(v, str):
+                    self._ps_notes[i] = v
+        ps_names = data.get("powershell_terminal_names", [])
+        if isinstance(ps_names, list):
+            for i, v in enumerate(ps_names[:12]):
+                if isinstance(v, str):
+                    self._ps_names[i] = v
+        ps_paths = data.get("powershell_terminal_paths", [])
+        if isinstance(ps_paths, list):
+            for i, v in enumerate(ps_paths[:12]):
+                if isinstance(v, str):
+                    self._ps_paths[i] = v
+        ps_lights = data.get("powershell_terminal_lights", [])
+        if isinstance(ps_lights, list):
+            for i, v in enumerate(ps_lights[:12]):
+                if isinstance(v, str) and v in ("", "ongoing", "done", "issue"):
+                    self._ps_light_states[i] = v
+        ps_bg = data.get("powershell_terminal_bg", "auto")
+        if isinstance(ps_bg, str) and ps_bg:
+            self._ps_bg = ps_bg
+        ps_font_mode = data.get("powershell_terminal_font_mode", "auto")
+        if ps_font_mode in ("auto", "fixed"):
+            self._ps_font_mode = ps_font_mode
+        ps_font_size = data.get("powershell_terminal_font_size", 14)
+        if isinstance(ps_font_size, (int, float)) and 6 <= ps_font_size <= 40:
+            self._ps_font_size = int(ps_font_size)
+        ps_target_cols = data.get("powershell_terminal_target_cols", 0)
+        if isinstance(ps_target_cols, int) and 0 <= ps_target_cols <= 400:
+            self._ps_target_cols = ps_target_cols
+        ps_font_face = data.get("powershell_terminal_font_face", "")
+        if isinstance(ps_font_face, str):
+            self._ps_font_face = ps_font_face.strip()
+        self._ps_claude_in_wt = bool(data.get("powershell_claude_in_wt", False))
+
+    def _save_config(self):
+        try:
+            data = {}
+            try:
+                with open(self._config_file, "r", encoding="utf-8") as f:
+                    old = json.load(f)
+                if isinstance(old, dict):
+                    data = old
+            except Exception:
+                pass
+            _cp = getattr(self, "_active_app_palette", None)
+            _custom_out = ({k: _cp[k] for k in self._COLOR_KEYS if k in _cp}
+                           if isinstance(_cp, dict) else None)
+            data.update({
+                "app_theme": self._app_theme.get() if hasattr(self, "_app_theme") else "pure_black",
+                "app_theme_custom": _custom_out,
+                "powershell_terminal_count": getattr(self, "_ps_count", 1),
+                "powershell_terminal_notes": getattr(self, "_ps_notes", [""] * 12),
+                "powershell_terminal_names": getattr(self, "_ps_names", [""] * 12),
+                "powershell_terminal_paths": getattr(self, "_ps_paths", [""] * 12),
+                "powershell_terminal_lights": getattr(self, "_ps_light_states", [""] * 12),
+                "powershell_terminal_bg": getattr(self, "_ps_bg", "auto"),
+                "powershell_terminal_font_mode": getattr(self, "_ps_font_mode", "auto"),
+                "powershell_terminal_font_size": getattr(self, "_ps_font_size", 14),
+                "powershell_terminal_target_cols": getattr(self, "_ps_target_cols", 0),
+                "powershell_terminal_font_face": getattr(self, "_ps_font_face", ""),
+                "powershell_claude_in_wt": bool(getattr(self, "_ps_claude_in_wt", False)),
+            })
+            tmp = self._config_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self._config_file)
+        except Exception as e:
+            print("[config] 保存失败:", e)
+
+    # ════════════════════════════════════════════════════════════════
+    # PowerShell 终端（以下方法从 excel_pdf_sync.py 原样抽出）
+    # ════════════════════════════════════════════════════════════════
+
+    # ════════════════════════════════════════════════════════════════
+    # PowerShell 终端（嵌入真实 conhost 控制台窗口）
+    # ════════════════════════════════════════════════════════════════
+
+
+    def _build_ps_tab(self, parent):
+        """构建「🖥 PowerShell」页签：数量选择 + 终端切换 + 宿主区 + 状态栏。"""
+        parent.rowconfigure(2, weight=1)
+        parent.columnconfigure(0, weight=1)
+
+        # ── 顶部工具条：数量选择 1..12 + 粘贴 + 重启 ──
+        bar = tk.Frame(parent, bg=PANEL)
+        bar.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+        tk.Label(bar, text="🖥 PowerShell 终端", bg=PANEL, fg=TEXT,
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(side=tk.LEFT)
+        RoundedButton(bar, text="🎨 颜色", bg=ENTRY, fg=TEXT, relief=tk.FLAT,
+                      font=("Microsoft YaHei UI", 8), padx=8, cursor="hand2",
+                      command=self._open_color_panel).pack(side=tk.LEFT, padx=(8, 0))
+        self._ps_bg_var = tk.StringVar(value=getattr(self, "_ps_bg", "auto"))
+        self._ps_bg_btn = RoundedButton(
+            bar, text="🎨 背景", bg=ENTRY, fg="white", relief=tk.FLAT,
+            font=("Microsoft YaHei UI", 8), padx=8, cursor="hand2",
+            command=self._ps_show_bg_menu)
+        self._ps_bg_btn.pack(side=tk.LEFT, padx=(8, 0))
+        RoundedButton(bar, text="⚙ 设置", bg="#454b63", fg="white",
+                      relief=tk.FLAT, font=("Microsoft YaHei UI", 8), padx=8,
+                      cursor="hand2", command=self._ps_open_settings).pack(side=tk.LEFT, padx=(4, 0))
+        RoundedButton(bar, text="📋 粘贴", bg="#454b63", fg="white",
+                      relief=tk.FLAT, font=("Microsoft YaHei UI", 8), padx=8,
+                      cursor="hand2", command=self._ps_paste_clipboard).pack(side=tk.RIGHT)
+        RoundedButton(bar, text="🌐 Windows Terminal", bg="#2b5f8f", fg="white",
+                      relief=tk.FLAT, font=("Microsoft YaHei UI", 8), padx=8,
+                      cursor="hand2",
+                      command=lambda: self._ps_launch_claude_in_wt(self._ps_active)).pack(side=tk.RIGHT, padx=(0, 4))
+        RoundedButton(bar, text="🔄 重启终端", bg="#454b63", fg="white",
+                      relief=tk.FLAT, font=("Microsoft YaHei UI", 8), padx=8,
+                      cursor="hand2", command=self._ps_restart).pack(side=tk.RIGHT)
+        for n in range(12, 0, -1):
+            b = RoundedButton(bar, text=str(n), bg=ENTRY, fg="white", relief=tk.FLAT,
+                              font=("Microsoft YaHei UI", 8, "bold"), padx=6,
+                              cursor="hand2", command=lambda n=n: self._ps_set_count(n))
+            b.pack(side=tk.RIGHT, padx=(0, 3))
+            self._ps_count_btns[n] = b
+        tk.Label(bar, text="数量:", bg=PANEL, fg=DIM,
+                 font=("Microsoft YaHei UI", 8)).pack(side=tk.RIGHT, padx=(0, 2))
+
+        # ── 终端切换条 ──
+        self._ps_term_bar = tk.Frame(parent, bg=BG)
+        self._ps_term_bar.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 4))
+
+        # ── 宿主区：每个终端一个宿主 Frame，只 grid 激活的那个 ──
+        self._ps_hosts_container = tk.Frame(parent, bg=CARD,
+                                            highlightbackground=BORDER,
+                                            highlightthickness=1)
+        self._ps_hosts_container.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 4))
+        self._ps_hosts_container.rowconfigure(0, weight=1)
+        self._ps_hosts_container.columnconfigure(0, weight=1)
+        # 容器尺寸变化 → 防抖后按新宽高比重算最优行列（窗口拉伸自动换布局）
+        self._ps_hosts_container.bind("<Configure>", self._ps_on_hosts_resize)
+
+        self._ps_status_var = tk.StringVar(value="正在启动终端…")
+        tk.Label(parent, textvariable=self._ps_status_var, bg=BG, fg=DIM,
+                 font=("Microsoft YaHei UI", 8)).grid(
+                 row=3, column=0, sticky="w", padx=8, pady=(0, 4))
+
+        # 按持久化数量创建终端（进程惰性启动），默认激活终端 1
+        self._ps_terminals = [self._ps_new_terminal(i) for i in range(self._ps_count)]
+        self._ps_rebuild_term_buttons()
+        self._ps_refresh_count_buttons()
+        self._ps_apply_layout()
+        self._ps_refresh_term_buttons()
+        self._ps_light_schedule()
+        self._ps_buffer_guard_schedule()
+        self.after(300, lambda: self._ps_start(0))
+
+
+    # ════════════════════════════════════════════════════════════════
+    # 🎨 颜色设置面板（页面颜色主题预设 + 自定义各区域颜色）
+    # ════════════════════════════════════════════════════════════════
+
+    _COLOR_KEYS = ("BG", "PANEL", "CARD", "ENTRY", "BORDER",
+                   "ACCENT", "GREEN", "TEXT", "DIM", "CANVAS")
+    _COLOR_LABELS = [
+        ("BG", "页面背景"), ("PANEL", "面板/工具栏"), ("CARD", "卡片背景"),
+        ("ENTRY", "输入框/按钮"), ("BORDER", "边框"), ("CANVAS", "终端/画布"),
+        ("TEXT", "主要文字"), ("DIM", "次要文字"),
+        ("ACCENT", "强调色"), ("GREEN", "成功/绿色"),
+    ]
+
+    def _normalize_palette(self, pal, name=None):
+        out = {}
+        if not isinstance(pal, dict):
+            return None
+        for k in self._COLOR_KEYS:
+            v = pal.get(k)
+            if not isinstance(v, str) or not re.match(r"^#[0-9a-fA-F]{6}$", v.strip()):
+                return None
+            out[k] = v.strip().lower()
+        out["name"] = name or pal.get("name") or "自定义"
+        return out
+
+    def _open_color_panel(self):
+        win = getattr(self, "_color_panel_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.lift()
+                    win.focus_force()
+                    return
+            except Exception:
+                pass
+        win = tk.Toplevel(self)
+        self._color_panel_win = win
+        win.title("🎨 颜色设置")
+        win.configure(bg=BG)
+        win.transient(self)
+        win.resizable(False, False)
+        FONT = ("Microsoft YaHei UI", 9)
+        FONT_B = ("Microsoft YaHei UI", 10, "bold")
+        cur_pal = dict(self._active_app_palette)
+
+        def on_close():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._color_panel_win = None
+            self._color_preset_btns = {}
+            self._color_swatches = {}
+            self._color_hexvars = {}
+
+        win.protocol("WM_DELETE_WINDOW", on_close)
+        win.bind("<Escape>", lambda e: on_close())
+
+        head = tk.Frame(win, bg=BG)
+        head.pack(fill=tk.X, padx=14, pady=(12, 4))
+        tk.Label(head, text="🎨 页面颜色设置", bg=BG, fg=TEXT,
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(side=tk.LEFT)
+        tk.Label(head, text="点预设立即生效 · 也可逐项自定义后点「应用自定义颜色」",
+                 bg=BG, fg=DIM, font=FONT).pack(side=tk.LEFT, padx=(10, 0))
+
+        tk.Label(win, text="预设颜色主题", bg=BG, fg=TEXT,
+                 font=FONT_B).pack(anchor="w", padx=14, pady=(8, 4))
+        grid = tk.Frame(win, bg=BG)
+        grid.pack(fill=tk.X, padx=14)
+        self._color_preset_btns = {}
+        preset_items = [(k, v) for k, v in self._app_themes.items() if isinstance(v, dict)]
+        cols = 4
+        for idx, (key, pal) in enumerate(preset_items):
+            b = tk.Button(
+                grid, text=pal.get("name", key), bg=pal.get("PANEL", PANEL),
+                fg=pal.get("TEXT", TEXT), activebackground=pal.get("ACCENT", ACCENT),
+                activeforeground="#ffffff", relief=tk.FLAT, bd=0,
+                highlightthickness=1, cursor="hand2", font=FONT,
+                width=12, pady=4,
+                command=lambda k=key: self._apply_preset_theme(k))
+            try:
+                b.configure(highlightbackground=pal.get("ACCENT", ACCENT),
+                            highlightcolor=pal.get("ACCENT", ACCENT))
+            except Exception:
+                pass
+            b.grid(row=idx // cols, column=idx % cols, padx=3, pady=3, sticky="ew")
+            self._color_preset_btns[key] = b
+        for c in range(cols):
+            grid.columnconfigure(c, weight=1)
+
+        tk.Label(win, text="自定义各个区域颜色（点击色块选择颜色）", bg=BG, fg=TEXT,
+                 font=FONT_B).pack(anchor="w", padx=14, pady=(10, 4))
+        custom_pal = dict(cur_pal)
+        cgrid = tk.Frame(win, bg=BG)
+        cgrid.pack(fill=tk.X, padx=14)
+        self._color_swatches = {}
+        self._color_hexvars = {}
+
+        def pick_color(key):
+            try:
+                col = colorchooser.askcolor(
+                    color=custom_pal.get(key, "#0f1117"),
+                    title="选择颜色：" + dict(self._COLOR_LABELS).get(key, key),
+                    parent=win)
+            except Exception:
+                col = None
+            if col and col[1]:
+                val = str(col[1]).lower()
+                custom_pal[key] = val
+                sw = self._color_swatches.get(key)
+                if sw is not None:
+                    try:
+                        sw.configure(bg=val)
+                    except Exception:
+                        pass
+                hv = self._color_hexvars.get(key)
+                if hv is not None:
+                    hv.set(val)
+
+        for r, (key, label) in enumerate(self._COLOR_LABELS):
+            tk.Label(cgrid, text=label, bg=BG, fg=TEXT, width=12, anchor="w",
+                     font=FONT).grid(row=r // 2, column=(r % 2) * 3, sticky="w",
+                                     padx=(0, 4), pady=2)
+            sw = tk.Button(cgrid, text="", width=4, height=1, relief=tk.FLAT, bd=1,
+                           bg=custom_pal.get(key, "#000000"), cursor="hand2",
+                           command=lambda k=key: pick_color(k))
+            sw.grid(row=r // 2, column=(r % 2) * 3 + 1, padx=(0, 2), pady=2)
+            self._color_swatches[key] = sw
+            hv = tk.StringVar(value=custom_pal.get(key, "#000000"))
+            self._color_hexvars[key] = hv
+            tk.Label(cgrid, textvariable=hv, bg=BG, fg=DIM, width=9,
+                     anchor="w", font=FONT).grid(
+                row=r // 2, column=(r % 2) * 3 + 2, sticky="w",
+                padx=(0, 12), pady=2)
+
+        btns = tk.Frame(win, bg=BG)
+        btns.pack(fill=tk.X, padx=14, pady=(12, 12))
+
+        def apply_custom():
+            pal = self._normalize_palette(custom_pal, name="自定义")
+            if not pal:
+                messagebox.showwarning("颜色设置", "颜色值必须是 #rrggbb 格式", parent=win)
+                return
+            self._app_themes["custom"] = pal
+            self._app_theme.set("custom")
+            self._apply_app_theme_new(pal, persist=True)
+            self._color_panel_refresh()
+
+        RoundedButton(btns, text="恢复默认", bg=ENTRY, fg=TEXT, relief=tk.FLAT,
+                      font=FONT, padx=10, pady=3, cursor="hand2",
+                      command=lambda: self._apply_preset_theme("pure_black")).pack(side=tk.LEFT)
+        RoundedButton(btns, text="关闭", bg=ENTRY, fg=TEXT, relief=tk.FLAT,
+                      font=FONT, padx=12, pady=3, cursor="hand2",
+                      command=on_close).pack(side=tk.RIGHT)
+        RoundedButton(btns, text="应用自定义颜色", bg=ACCENT, fg="white",
+                      relief=tk.FLAT, font=FONT, padx=14, pady=3, cursor="hand2",
+                      command=apply_custom).pack(side=tk.RIGHT, padx=(0, 6))
+
+        self._color_panel_refresh()
+
+    def _color_panel_refresh(self):
+        cur_key = self._app_theme.get()
+        pal = self._active_app_palette
+        for k, b in getattr(self, "_color_preset_btns", {}).items():
+            try:
+                if k == cur_key:
+                    b.configure(relief=tk.FLAT, bd=0, highlightthickness=2,
+                                highlightbackground=pal.get("ACCENT", ACCENT),
+                                highlightcolor=pal.get("ACCENT", ACCENT))
+                else:
+                    b.configure(highlightthickness=1,
+                                highlightbackground=b.cget("bg"),
+                                highlightcolor=b.cget("bg"))
+            except Exception:
+                pass
+        for key in self._COLOR_KEYS:
+            sw = getattr(self, "_color_swatches", {}).get(key)
+            hv = getattr(self, "_color_hexvars", {}).get(key)
+            if sw is not None:
+                try:
+                    sw.configure(bg=pal.get(key, "#000000"))
+                except Exception:
+                    pass
+            if hv is not None:
+                try:
+                    hv.set(pal.get(key, "#000000"))
+                except Exception:
+                    pass
+
+    def _apply_preset_theme(self, key):
+        pal = self._app_themes.get(key)
+        if not isinstance(pal, dict):
+            return
+        self._app_theme.set(key)
+        self._apply_app_theme_new(pal, persist=True)
+        self._color_panel_refresh()
+
+    def _apply_app_theme_new(self, new_pal, persist=True):
+        new = self._normalize_palette(new_pal)
+        if not new:
+            new = self._normalize_palette(self._app_themes.get("pure_black"))
+        if not new:
+            return
+        old = getattr(self, "_active_app_palette", None) or dict(new)
+        color_map = {str(old[k]).lower(): new[k] for k in self._COLOR_KEYS}
+
+        def recolor(widget):
+            if isinstance(widget, (RoundedButton, SlimScrollbar)):
+                try:
+                    widget._refresh_theme(color_map, new)
+                except Exception:
+                    pass
+                return
+            try:
+                keys = set(widget.keys())
+            except Exception:
+                keys = set()
+            updates = {}
+            for option in ("background", "foreground", "activebackground",
+                           "activeforeground", "selectcolor", "insertbackground",
+                           "highlightbackground", "highlightcolor", "troughcolor"):
+                if option not in keys:
+                    continue
+                try:
+                    current = str(widget.cget(option)).lower()
+                except Exception:
+                    continue
+                if current in color_map:
+                    updates[option] = color_map[current]
+            if updates:
+                try:
+                    widget.configure(**updates)
+                except Exception:
+                    pass
+            try:
+                children = widget.winfo_children()
+            except Exception:
+                children = ()
+            for child in children:
+                recolor(child)
+
+        recolor(self)
+        globals().update({k: new[k] for k in self._COLOR_KEYS})
+        try:
+            _apply_theme_to_globals(new)
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_ps_bg", "auto") == "auto" and getattr(self, "_ps_terminals", None):
+                for _i in range(getattr(self, "_ps_count", 0)):
+                    _t = self._ps_term(_i)
+                    if _t and _t.get("started") and _t.get("hwnd"):
+                        self._ps_set_background(_i)
+        except Exception:
+            pass
+        self._active_app_palette = dict(new)
+        self.configure(bg=new["BG"])
+        try:
+            for _i in range(len(getattr(self, "_term_cards", []) or [])):
+                for _side in ("a", "q"):
+                    self._term_rail_draw(_i, _side)
+        except Exception:
+            pass
+        if persist:
+            try:
+                self._save_config()
+            except Exception:
+                pass
+
+    def _find_pwsh(self):
+        """定位 pwsh.exe（PowerShell 7），找不到回退 powershell.exe（5.1）。"""
+        import shutil
+        for exe in ("pwsh", "powershell"):
+            p = shutil.which(exe)
+            if p:
+                return p
+        for p in (r"C:\Program Files\PowerShell\7\pwsh.exe",
+                  r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"):
+            if os.path.isfile(p):
+                return p
+        return None
+
+    def _ps_enum_console_windows(self):
+        """枚举当前所有类名 ConsoleWindowClass 的顶层窗口句柄。"""
+        user32 = self._get_user32()
+        result = set()
+        WNDENUMPROC = ctypes.WINFUNCTYPE(
+            ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        @WNDENUMPROC
+        def cb(hwnd, lparam):
+            try:
+                cls = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(hwnd, cls, 64)
+                if cls.value == "ConsoleWindowClass":
+                    result.add(int(hwnd))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(cb, 0)
+        return result
+
+    def _ps_find_new_console(self, before):
+        for hwnd in self._ps_enum_console_windows():
+            if hwnd not in before:
+                return hwnd
+        return None
+
+    def _ps_term(self, idx=None):
+        """返回指定（默认激活）终端状态 dict；越界/未建则 None。"""
+        if idx is None:
+            idx = self._ps_active
+        try:
+            return self._ps_terminals[idx]
+        except (IndexError, TypeError):
+            return None
+
+    def _ps_focused_terminal(self):
+        """返回当前持有键盘焦点的终端索引（含子窗口）；无则回退激活索引。"""
+        try:
+            info = _GUITHREADINFO()
+            info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+            user32 = self._get_user32()
+            if not user32.GetGUIThreadInfo(0, ctypes.byref(info)):
+                return self._ps_active
+            hwnd = int(info.hwndFocus) if info.hwndFocus else 0
+            if not hwnd:
+                return self._ps_active
+            for i, t in enumerate(self._ps_terminals):
+                root = t["hwnd"]
+                if not root:
+                    continue
+                cur = hwnd
+                for _ in range(8):
+                    if cur == root:
+                        return i
+                    cur = user32.GetParent(cur)
+                    if not cur:
+                        break
+        except Exception:
+            pass
+        return self._ps_active
+
+    def _ps_agent_icon(self, kind, size=20):
+        """缓存并返回 AI 工具图标 PhotoImage（PIL 生成，透明底）。"""
+        cache = getattr(self, "_ps_agent_icons", None)
+        if cache is None:
+            cache = self._ps_agent_icons = {}
+        key = (kind, size)
+        if key not in cache:
+            try:
+                cache[key] = ImageTk.PhotoImage(_make_agent_icon(kind, size))
+            except Exception:
+                cache[key] = None
+        return cache[key]
+
+    def _ps_agent_button(self, parent, kind, label, command):
+        """AI 工具图标按钮（只显示标志，省面积）；悬停状态栏显示名称与命令。"""
+        photo = self._ps_agent_icon(kind, 20)
+        try:
+            bg = parent["bg"]
+        except Exception:
+            bg = CARD
+        def tip():
+            try:
+                self._ps_status_var.set(f"▶ {label}：在当前终端项目路径运行 {kind}")
+            except Exception:
+                pass
+        if photo is not None:
+            b = tk.Button(parent, image=photo, command=command, bd=0,
+                          relief=tk.FLAT, bg=bg, activebackground=ENTRY,
+                          highlightthickness=0, padx=2, pady=0,
+                          cursor="hand2", takefocus=0)
+            b._keep_img = photo
+            b.bind("<Enter>", lambda e, w=b: (w.configure(bg=ENTRY), tip()))
+            b.bind("<Leave>", lambda e, w=b: w.configure(bg=bg))
+        else:
+            glyph = {"claude": "✻", "codebuddy": "☺", "codex": "⌬",
+                     "opencode": "</>"}.get(kind, "AI")
+            color = {"claude": "#d97757", "codebuddy": GREEN,
+                     "codex": TEXT, "opencode": "#f59e0b"}.get(kind, TEXT)
+            b = RoundedButton(parent, text=glyph, bg=color, fg="white",
+                              relief=tk.FLAT, font=("Microsoft YaHei UI", 8, "bold"),
+                              padx=4, pady=1, cursor="hand2", command=command)
+            b.bind("<Enter>", lambda e: tip(), add="+")
+        return b
+
+    def _ps_new_terminal(self, idx):
+        """新建一个终端：外层 cell（备注行 + 子项目路径行 + 宿主 Frame）+ 状态 dict（进程惰性启动）。"""
+        cell = tk.Frame(self._ps_hosts_container, bg=CARD)
+        cell.rowconfigure(2, weight=1)
+        cell.columnconfigure(0, weight=1)
+        hdr = tk.Frame(cell, bg=CARD)
+        hdr.grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 1))
+        # 状态灯（圆灯）：左键循环 无→进行中(绿红闪)→完成(绿)→问题(红)；右键直接选
+        light = tk.Canvas(hdr, width=18, height=18, bg=CARD,
+                          highlightthickness=0, cursor="hand2")
+        light.pack(side=tk.LEFT, padx=(0, 4))
+        light.bind("<Button-1>", lambda e, i=idx: self._ps_light_cycle(i))
+        light.bind("<Button-3>", lambda e, i=idx: self._ps_light_menu(i, e))
+        # 右到左排：OpenCode → Codex → CodeBuddy → Claude（图标按钮省面积，与 Linux 版一致）
+        self._ps_agent_button(hdr, "opencode", "OpenCode",
+                              lambda i=idx: self._ps_on_agent_btn(i, "opencode")).pack(
+            side=tk.RIGHT, padx=(0, 2))
+        self._ps_agent_button(hdr, "codex", "Codex",
+                              lambda i=idx: self._ps_on_agent_btn(i, "codex")).pack(
+            side=tk.RIGHT, padx=(0, 2))
+        self._ps_agent_button(hdr, "codebuddy", "CodeBuddy",
+                              lambda i=idx: self._ps_on_codebuddy_btn(i)).pack(
+            side=tk.RIGHT, padx=(0, 2))
+        self._ps_agent_button(hdr, "claude", "Claude",
+                              lambda i=idx: self._ps_run_claude_button(i)).pack(
+            side=tk.RIGHT, padx=(0, 2))
+        note = tk.Label(hdr, bg=CARD, fg=DIM, anchor="w",
+                        font=("Microsoft YaHei UI", 8), cursor="hand2")
+        note.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        note.bind("<Button-1>", lambda e, i=idx: self._ps_edit_note(i))
+        # 子项目路径行：双击文字 → cd 该路径并运行 claude；✎ → 选择/更换目录
+        prow = tk.Frame(cell, bg=CARD)
+        prow.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 1))
+        path_lbl = tk.Label(prow, bg=CARD, fg=DIM, anchor="w",
+                            width=self._PS_PATH_LABEL_WIDTH,
+                            font=("Microsoft YaHei UI", 8), cursor="hand2")
+        path_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        path_lbl.bind("<Double-Button-1>", lambda e, i=idx: self._ps_on_path_dblclick(i))
+        path_lbl.bind("<Button-3>", lambda e, i=idx: self._ps_path_menu(i, e))
+        path_lbl.bind("<Enter>", lambda e, i=idx: self._ps_show_full_path(i))
+        edit_b = tk.Label(prow, text="✎", bg=CARD, fg=DIM,
+                          font=("Microsoft YaHei UI", 8), cursor="hand2")
+        edit_b.pack(side=tk.RIGHT, padx=(4, 0))
+        edit_b.bind("<Button-1>", lambda e, i=idx: self._ps_pick_project_path(i))
+        host = tk.Frame(cell, bg=CARD)
+        host.grid(row=2, column=0, sticky="nsew")
+        t = {"cell": cell, "note_label": note, "path_label": path_lbl,
+             "light": light,
+             "host_frame": host,
+             "host_hwnd": None, "hwnd": None, "process": None,
+             "orig_parent": None, "orig_style": None, "orig_exstyle": None,
+             "status": "未启动", "started": False, "font_size": None}
+        host.bind("<Configure>", lambda e, i=idx: self._ps_on_resize(i))
+        host.bind("<Button-1>", lambda e, i=idx: self._ps_activate(i))
+        self._ps_refresh_note_text(t, idx)
+        self._ps_refresh_path_text(t, idx)
+        self._ps_refresh_light(t, idx)
+        return t
+
+    # ── 终端状态灯（圆灯）：""无 / ongoing 绿红闪烁 / done 绿 / issue 红 ──
+
+    _PS_LIGHT_GREEN = "#2ecc71"
+    _PS_LIGHT_RED = "#e74c3c"
+    _PS_LIGHT_OFF = "#4a5066"
+    _PS_LIGHT_ORDER = ["", "ongoing", "done", "issue"]
+    _PS_HOOK_SCRIPT = '''import json, os, sys
+state_path = os.environ.get("BJZY_TERM_STATE")
+if not state_path:
+    sys.exit(0)
+event = sys.argv[1] if len(sys.argv) > 1 else ""
+state = ""
+if event in ("working", "done", "blocked", "idle"):
+    state = event
+elif event == "notification":
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        payload = {}
+    nt = str(payload.get("notification_type") or payload.get("type") or "")
+    if nt in ("permission_prompt", "elicitation_dialog"):
+        state = "blocked"
+if not state:
+    sys.exit(0)
+try:
+    tmp = state_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(state)
+    os.replace(tmp, state_path)
+except Exception:
+    pass
+'''
+
+    def _ps_light_cycle(self, idx, event=None):
+        cur = self._ps_light_states[idx] if idx < len(self._ps_light_states) else ""
+        try:
+            nxt = self._PS_LIGHT_ORDER[
+                (self._PS_LIGHT_ORDER.index(cur) + 1) % len(self._PS_LIGHT_ORDER)]
+        except ValueError:
+            nxt = "ongoing"
+        self._ps_set_light(idx, nxt)
+
+    def _ps_set_light(self, idx, state):
+        if idx >= len(self._ps_light_states):
+            self._ps_light_states.extend([""] * (idx + 1 - len(self._ps_light_states)))
+        self._ps_light_states[idx] = state
+        t = self._ps_term(idx)
+        if t:
+            self._ps_refresh_light(t, idx)
+        try:
+            self._save_config()
+        except Exception:
+            pass
+        label = {"ongoing": "进行中（绿红闪烁）", "done": "完成（绿）",
+                 "issue": "问题（红）", "": "无状态"}.get(state, state)
+        if t:
+            t["status"] = f"🟢🔴 终端 {idx + 1} 状态灯：{label}"
+            if idx == self._ps_active:
+                try:
+                    self._ps_status_var.set(t["status"])
+                except Exception:
+                    pass
+
+    def _ps_refresh_light(self, t, idx):
+        """重绘终端 idx 的圆形状态灯（t 为终端 dict，创建期也可直接调用）。"""
+        if not t or not t.get("light"):
+            return
+        state = self._ps_light_states[idx] if idx < len(self._ps_light_states) else ""
+        c = t["light"]
+        try:
+            c.delete("all")
+            if state == "ongoing":
+                color = (self._PS_LIGHT_GREEN if getattr(self, "_ps_light_phase", False)
+                         else self._PS_LIGHT_RED)
+            elif state == "done":
+                color = self._PS_LIGHT_GREEN
+            elif state == "issue":
+                color = self._PS_LIGHT_RED
+            else:
+                color = self._PS_LIGHT_OFF
+            c.create_oval(1, 1, 17, 17, outline=color, width=2)
+            c.create_oval(4, 4, 14, 14, fill=color, outline=color)
+        except Exception:
+            pass
+
+    def _ps_light_menu(self, idx, event):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="🟢 完成", command=lambda: self._ps_set_light(idx, "done"))
+        menu.add_command(label="🔴 问题", command=lambda: self._ps_set_light(idx, "issue"))
+        menu.add_command(label="🟢🔴 进行中（闪烁）",
+                         command=lambda: self._ps_set_light(idx, "ongoing"))
+        menu.add_separator()
+        menu.add_command(label="⚪ 无状态", command=lambda: self._ps_set_light(idx, ""))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _ps_light_schedule(self):
+        try:
+            self._ps_light_job = self.after(500, self._ps_light_tick)
+        except Exception:
+            pass
+
+    def _ps_light_tick(self):
+        self._ps_light_job = None
+        self._ps_light_phase = not getattr(self, "_ps_light_phase", False)
+        try:
+            for i, t in enumerate(getattr(self, "_ps_terminals", []) or []):
+                self._ps_poll_hook_state(i)
+                st = self._ps_light_states[i] if i < len(self._ps_light_states) else ""
+                if st == "ongoing":
+                    self._ps_refresh_light(t, i)
+        except Exception:
+            pass
+        self._ps_light_schedule()
+
+    # ── Claude Code hooks：自动同步终端状态灯 ──
+    #   claude 工作(UserPromptSubmit/PreToolUse/PostToolUse) → working（绿红闪）
+    #   claude 完成(Stop) → done（绿）
+    #   需要用户处理(Notification: permission_prompt/elicitation_dialog / PostToolUseFailure) → blocked（红）
+    #   会话退出(SessionEnd) → idle（灭）
+    #   启动 claude 时用 --settings 传临时 hooks 文件（不改全局 ~/.claude/settings.json）；
+    #   终端环境变量 BJZY_TERM_STATE 指向本终端状态文件，hooks 写入，本程序 500ms 轮询读取。
+
+    def _ps_hook_python(self):
+        import shutil
+        exe = sys.executable or ""
+        base = os.path.basename(exe).lower()
+        if exe and base.startswith("python") and not getattr(sys, "frozen", False):
+            return exe
+        return (shutil.which("python") or shutil.which("python3")
+                or shutil.which("py"))
+
+    def _ps_hook_settings_path(self, idx):
+        """生成临时 claude --settings 文件（含状态 hooks），返回路径；失败返回 None。"""
+        import json
+        import tempfile
+        try:
+            py = self._ps_hook_python()
+            if not py:
+                return None
+            d = os.path.join(tempfile.gettempdir(), "bjzy_term_hooks")
+            os.makedirs(d, exist_ok=True)
+            script = os.path.join(d, "bjzy_term_state.py")
+            old = ""
+            try:
+                if os.path.isfile(script):
+                    with open(script, "r", encoding="utf-8") as f:
+                        old = f.read()
+            except Exception:
+                old = ""
+            if old != self._PS_HOOK_SCRIPT:
+                with open(script, "w", encoding="utf-8") as f:
+                    f.write(self._PS_HOOK_SCRIPT)
+            cmd_base = '"{}" "{}"'.format(py, script)
+            event_map = [("UserPromptSubmit", "working"),
+                         ("PreToolUse", "working"),
+                         ("PostToolUse", "working"),
+                         ("PostToolUseFailure", "blocked"),
+                         ("Notification", "notification"),
+                         ("Stop", "done"),
+                         ("SessionEnd", "idle")]
+            hooks = {}
+            for ev, arg in event_map:
+                hooks[ev] = [{"hooks": [{"type": "command",
+                                         "command": f"{cmd_base} {arg}"}]}]
+            settings = os.path.join(d, f"settings_{os.getpid()}_{idx}.json")
+            with open(settings, "w", encoding="utf-8") as f:
+                json.dump({"hooks": hooks}, f, ensure_ascii=False, indent=2)
+            return settings
+        except Exception as e:
+            print("[PS] 生成 claude 状态 hook 设置失败:", e)
+            return None
+
+    def _ps_state_file(self, idx):
+        import tempfile
+        d = os.path.join(tempfile.gettempdir(), "bjzy_term_states")
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            pass
+        return os.path.join(d, f"term_{os.getpid()}_{idx}.state")
+
+    def _ps_poll_hook_state(self, idx):
+        """轮询本终端状态文件（claude hooks 写入）→ 自动更新状态灯。"""
+        terms = getattr(self, "_ps_terminals", []) or []
+        t = terms[idx] if idx < len(terms) else None
+        if not t:
+            return
+        sf = t.get("state_file")
+        if not sf:
+            return
+        try:
+            with open(sf, "r", encoding="utf-8", errors="ignore") as f:
+                st = f.read().strip()
+        except Exception:
+            return
+        if st == t.get("hook_state", ""):
+            return
+        t["hook_state"] = st
+        mapped = {"working": "ongoing", "done": "done",
+                  "blocked": "issue", "idle": ""}.get(st)
+        if mapped is None:
+            return
+        if idx >= len(self._ps_light_states):
+            self._ps_light_states.extend([""] * (idx + 1 - len(self._ps_light_states)))
+        self._ps_light_states[idx] = mapped
+        self._ps_refresh_light(t, idx)
+        try:
+            self._save_config()
+        except Exception:
+            pass
+        label = {"ongoing": "进行中（绿红闪烁）", "done": "完成（绿）",
+                 "issue": "问题（红）", "": "无状态"}.get(mapped, mapped)
+        if st in ("working", "done", "blocked", "idle"):
+            t["status"] = f"🟢🔴 终端 {idx + 1} claude：{label}"
+            if idx == self._ps_active:
+                try:
+                    self._ps_status_var.set(t["status"])
+                except Exception:
+                    pass
+
+    _PS_PATH_DISPLAY_MAX = 24
+    _PS_PATH_LABEL_WIDTH = 28
+
+    @staticmethod
+    def _ps_short_path_label(path, max_units=24):
+        """路径行只显示最后一级子文件夹名（按显示宽度截断）。
+        避免长路径把该终端卡片/列撑宽、导致其他短路径终端被挤小。"""
+        if not path:
+            return ""
+        p = path.rstrip("/\\")
+        base = os.path.basename(p.replace("\\", "/")) if p else ""
+        if not base:
+            base = p or "/"
+        out = ""
+        units = 0
+        for ch in base:
+            cu = 2 if ord(ch) > 0x2E7F else 1
+            if units + cu > max_units:
+                if out:
+                    out = out[:-1] + "…"
+                else:
+                    out = "…"
+                break
+            out += ch
+            units += cu
+        return out or base
+
+    def _ps_show_full_path(self, idx):
+        path = self._ps_paths[idx].strip() if idx < len(self._ps_paths) else ""
+        if not path:
+            return
+        msg = f"📁 终端 {idx + 1} 完整路径：{path}"
+        t = self._ps_term(idx)
+        if t:
+            t["status"] = msg
+        try:
+            self._ps_status_var.set(msg)
+        except Exception:
+            pass
+
+    def _ps_refresh_path_text(self, t, idx):
+        """把终端 idx 的子项目路径显示到路径行（只显示末级文件夹名；空路径显示提示）。"""
+        try:
+            path = self._ps_paths[idx].strip()
+        except (IndexError, AttributeError):
+            path = ""
+        if path:
+            shown = self._ps_short_path_label(path, self._PS_PATH_DISPLAY_MAX)
+            t["path_label"].config(text="📁 " + shown, fg="#6fb3ff")
+        else:
+            t["path_label"].config(text="📁 双击选择路径", fg=DIM)
+
+    def _ps_pick_project_path(self, idx):
+        """选择该终端的子项目路径并持久化。"""
+        t = self._ps_term(idx)
+        if not t:
+            return
+        old = self._ps_paths[idx] if idx < len(self._ps_paths) else ""
+        init = old if (old and os.path.isdir(old)) else os.path.expanduser("~")
+        path = filedialog.askdirectory(
+            parent=self, title=f"终端 {idx + 1} 子项目路径", initialdir=init,
+            mustexist=True)
+        if not path:
+            return
+        path = os.path.normpath(path)
+        if idx >= len(self._ps_paths):
+            self._ps_paths.extend([""] * (idx + 1 - len(self._ps_paths)))
+        self._ps_paths[idx] = path
+        self._ps_refresh_path_text(t, idx)
+        self._save_config()
+
+    def _ps_path_menu(self, idx, event):
+        """右键路径行：设置/清除子项目路径。"""
+        menu = tk.Menu(self, tearoff=0)
+        full_path = self._ps_paths[idx].strip() if idx < len(self._ps_paths) else ""
+        menu.add_command(label=f"📁 {full_path or '(未设置路径)'}",
+                         state="disabled", command=lambda: None)
+        menu.add_separator()
+        menu.add_command(label="选择/更换子项目路径…",
+                         command=lambda: self._ps_pick_project_path(idx))
+        menu.add_command(label="清除路径", command=lambda: self._ps_clear_project_path(idx))
+        menu.add_separator()
+        menu.add_command(label="🌐 在 Windows Terminal 中运行 Claude（图标完整）",
+                         command=lambda: self._ps_launch_claude_in_wt(idx))
+        menu.add_command(label="🤖 运行 codebuddy（WorkBuddy）",
+                         command=lambda: self._ps_on_codebuddy_btn(idx))
+        menu.add_command(label="🧩 运行 codex",
+                         command=lambda: self._ps_on_agent_btn(idx, "codex"))
+        menu.add_command(label="🧩 运行 opencode",
+                         command=lambda: self._ps_on_agent_btn(idx, "opencode"))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _ps_clear_project_path(self, idx):
+        t = self._ps_term(idx)
+        if not t or idx >= len(self._ps_paths):
+            return
+        self._ps_paths[idx] = ""
+        self._ps_refresh_path_text(t, idx)
+        self._save_config()
+
+    def _ps_on_path_dblclick(self, idx):
+        """双击路径行：空 → 选择目录；已设置 → 在该终端 cd 到路径并运行 claude。"""
+        path = self._ps_paths[idx] if idx < len(self._ps_paths) else ""
+        path = path.strip()
+        if not path:
+            self._ps_pick_project_path(idx)
+            return
+        if not os.path.isdir(path):
+            messagebox.showwarning(
+                f"终端 {idx + 1} 子项目路径",
+                f"路径不存在：\n{path}\n\n请点 ✎ 重新选择。", parent=self)
+            return
+        self._ps_run_claude_in_project(idx, path)
+
+    def _ps_find_wt(self):
+        """定位 Windows Terminal 的 wt.exe；找不到返回 None。"""
+        import shutil
+        for name in ("wt", "wt.exe"):
+            p = shutil.which(name)
+            if p:
+                return p
+        la = os.environ.get("LOCALAPPDATA", "")
+        if la:
+            p = os.path.join(la, "Microsoft", "WindowsApps", "wt.exe")
+            if os.path.isfile(p):
+                return p
+        return None
+
+    def _ps_launch_claude_in_wt(self, idx=None, path=None):
+        """在 Windows Terminal 新窗口中运行 claude（推荐：现代渲染器 DirectWrite
+        有字体回退，Claude 图标完整；按可见宽度自动换行不溢出；仍通过同一 hooks
+        状态文件联动本终端的圆形状态灯）。经典 conhost 嵌不进去的正是这个渲染器。"""
+        import base64
+        idx = self._ps_active if idx is None else idx
+        t = self._ps_term(idx)
+        if not t:
+            return
+        if path is None:
+            path = self._ps_paths[idx].strip() if idx < len(self._ps_paths) else ""
+        path = (path or "").strip()
+        if not path:
+            path = os.path.expanduser("~")
+        if not os.path.isdir(path):
+            messagebox.showwarning(
+                f"终端 {idx + 1} 子项目路径",
+                f"路径不存在：\n{path}\n\n请点 ✎ 重新选择。", parent=self)
+            return
+        wt = self._ps_find_wt()
+        if not wt:
+            messagebox.showinfo(
+                "未找到 Windows Terminal",
+                "未找到 wt.exe（Windows Terminal）。\n\n"
+                "请先从微软商店安装「Windows 终端」，安装后即可右键路径行"
+                "选择「在 Windows Terminal 中运行 Claude」。", parent=self)
+            return
+        shell = self._find_pwsh() or "pwsh.exe"
+        # 状态文件 + claude hooks（与嵌入终端共用同一套状态灯联动）
+        sf = t.get("state_file") or self._ps_state_file(idx)
+        try:
+            with open(sf, "w", encoding="utf-8") as f:
+                f.write("")
+        except Exception:
+            pass
+        t["state_file"] = sf
+        t["hook_state"] = ""
+        hset = self._ps_hook_settings_path(idx)
+
+        def _sq(s):
+            return str(s).replace("'", "''")
+
+        # Windows Terminal 可能由已运行的进程托管新窗口，环境变量不一定透传：
+        # 把 BJZY_TERM_STATE 直接写进 PowerShell 命令里，确保 hooks 能找到状态文件。
+        parts = ["$env:BJZY_TERM_STATE = '" + _sq(sf) + "'",
+                 "Set-Location -LiteralPath '" + _sq(path) + "'"]
+        if hset:
+            claude_inv = ("& claude --settings '" + _sq(hset)
+                          + "' --permission-mode auto")
+        else:
+            claude_inv = "& claude --permission-mode auto"
+        parts.append(
+            "if (Get-Command claude -ErrorAction SilentlyContinue) { "
+            + claude_inv + " } else { Write-Host "
+            "'[终端] 未找到 claude 命令，已进入项目目录，可手动运行 claude' }")
+        ps_cmd = "; ".join(parts)
+        enc = base64.b64encode(ps_cmd.encode("utf-16-le")).decode("ascii")
+        cmd = [wt, "-d", path, shell, "-NoLogo", "-NoExit",
+               "-EncodedCommand", enc]
+        env = dict(os.environ)
+        env["BJZY_TERM_STATE"] = sf
+        try:
+            subprocess.Popen(cmd, cwd=path, env=env)
+        except Exception as e:
+            messagebox.showerror(
+                "Windows Terminal 启动失败", f"无法启动 {wt}：\n{e}", parent=self)
+            return
+        if idx >= len(self._ps_light_states):
+            self._ps_light_states.extend([""] * (idx + 1 - len(self._ps_light_states)))
+        self._ps_light_states[idx] = "ongoing"
+        self._ps_refresh_light(t, idx)
+        msg = f"🌐 已在 Windows Terminal 打开终端 {idx + 1} 的 Claude：{path}"
+        t["status"] = msg
+        if idx == self._ps_active:
+            try:
+                self._ps_status_var.set(msg)
+            except Exception:
+                pass
+        try:
+            self._save_config()
+        except Exception:
+            pass
+
+    def _ps_run_claude_in_project(self, idx, path):
+        """双击路径：在该终端槽位重启嵌入 PowerShell，cwd=项目路径并直接运行 claude
+        （等价 Ubuntu 版内嵌终端 cd <path> && claude；不再向现有 shell 粘贴命令，
+        避免终端正在跑 claude 时把命令打进 claude 输入框）。
+        设置里勾选「双击路径用 Windows Terminal 运行 Claude」时改为在 Windows
+        Terminal 打开（图标完整、自动换行）。"""
+        t = self._ps_term(idx)
+        if not t:
+            return
+        self._ps_active = idx
+        self._ps_refresh_term_buttons()
+        if getattr(self, "_ps_claude_in_wt", False):
+            self._ps_launch_claude_in_wt(idx, path)
+            return
+        # 运行 claude = 项目进行中：自动点亮绿灯+红灯闪烁
+        if idx >= len(self._ps_light_states):
+            self._ps_light_states.extend([""] * (idx + 1 - len(self._ps_light_states)))
+        self._ps_light_states[idx] = "ongoing"
+        self._ps_refresh_light(t, idx)
+        try:
+            self._save_config()
+        except Exception:
+            pass
+        self._ps_cleanup_terminal(idx, silent=True)
+        self._ps_start(idx, cwd=path, run_claude=True)
+
+    def _ps_run_claude_button(self, idx):
+        """点终端卡片「🤖 claude」按钮：按该终端路径直接运行 claude（等同双击路径）。"""
+        self._ps_on_path_dblclick(idx)
+
+    def _ps_on_agent_btn(self, idx, agent):
+        """点终端卡片 AI 工具图标：按该终端子项目路径直接运行对应 CLI。"""
+        path = self._ps_paths[idx].strip() if idx < len(self._ps_paths) else ""
+        if not path:
+            self._ps_pick_project_path(idx)
+            return
+        if not os.path.isdir(path):
+            messagebox.showwarning(
+                f"终端 {idx + 1} 子项目路径",
+                f"路径不存在：\n{path}\n\n请点 ✎ 重新选择。", parent=self)
+            return
+        self._ps_run_agent_in_project(idx, path, agent)
+
+    def _ps_run_agent_in_project(self, idx, path, agent):
+        """在该终端槽位重启嵌入 PowerShell/Windows Terminal 并运行对应 AI CLI。"""
+        t = self._ps_term(idx)
+        if not t:
+            return
+        if agent == "claude":
+            self._ps_run_claude_in_project(idx, path)
+            return
+        self._ps_active = idx
+        self._ps_refresh_term_buttons()
+        self._ps_cleanup_terminal(idx, silent=True)
+        self._ps_start(idx, cwd=path, run_agent=agent)
+
+    def _ps_on_codebuddy_btn(self, idx):
+        """点终端卡片 CodeBuddy 标志：按该终端子项目路径直接运行 codebuddy（WorkBuddy CLI）。"""
+        self._ps_on_agent_btn(idx, "codebuddy")
+
+    def _ps_run_codebuddy_in_project(self, idx, path):
+        """在该终端槽位重启嵌入 PowerShell，cwd=项目路径并直接运行 codebuddy。"""
+        self._ps_run_agent_in_project(idx, path, "codebuddy")
+
+    def _ps_refresh_note_text(self, t, idx):
+        """把终端 idx 的备注显示到其备注行（空备注显示为可点的提示文案）。
+        直接传终端 dict t（而非按 idx 回查），避免列表推导建终端时 _ps_terminals 尚未赋值。"""
+        try:
+            text = self._ps_notes[idx].strip()
+        except (IndexError, AttributeError):
+            text = ""
+        if text:
+            t["note_label"].config(text="🔖 " + text, fg=TEXT)
+        else:
+            t["note_label"].config(text="✎ 点此添加备注", fg=DIM)
+
+    def _ps_edit_note(self, idx):
+        """点击备注行 → 弹窗编辑该终端的备注（说明它在跑什么工作）。"""
+        t = self._ps_term(idx)
+        if not t:
+            return
+        old = self._ps_notes[idx] if idx < len(self._ps_notes) else ""
+        new = simpledialog.askstring(
+            f"终端 {idx + 1} 备注", "这行备注显示在该终端上方，写清它主要跑什么工作：",
+            initialvalue=old, parent=self)
+        if new is None:
+            return
+        new = new.strip()
+        if idx >= len(self._ps_notes):
+            self._ps_notes.extend([""] * (idx + 1 - len(self._ps_notes)))
+        self._ps_notes[idx] = new
+        self._ps_refresh_note_text(t, idx)
+        self._save_config()
+
+    def _ps_rebuild_term_buttons(self):
+        # 整条切换条一次性清空（含每个 cell 容器 Frame），否则旧 cell 未销毁会累积空白，
+        # 点击多次「数量」后把「终端/片段」按钮越推越右甚至顶出可视区。
+        self._ps_close_snippet_popup()
+        for child in self._ps_term_bar.winfo_children():
+            child.destroy()
+        self._ps_term_btns.clear()
+        self._ps_snippet_btns = {}
+        for i in range(self._ps_count):
+            cell = tk.Frame(self._ps_term_bar, bg=BG)
+            cell.pack(side=tk.LEFT, padx=(0, 4))
+            name = self._ps_names[i].strip() if i < len(self._ps_names) else ""
+            label = name or f"终端 {i+1}"
+            b = RoundedButton(cell, text=label, bg=ENTRY,
+                              fg="white", relief=tk.FLAT,
+                              font=("Microsoft YaHei UI", 8, "bold"), padx=10,
+                              cursor="hand2", command=lambda i=i: self._ps_switch(i))
+            b.pack(side=tk.LEFT)
+            # 右键重命名（add="+" 保留按钮自身左键点击/悬停）
+            b.bind("<Button-3>", lambda e, i=i: self._ps_rename_terminal(i), add="+")
+            sb = RoundedButton(cell, text="📝", bg=ENTRY, fg="white", relief=tk.FLAT,
+                               font=("Microsoft YaHei UI", 8), padx=6,
+                               cursor="hand2", command=lambda i=i: self._ps_open_snippets(i))
+            sb.pack(side=tk.LEFT, padx=(2, 0))
+            # hover 弹片段列表（add="+" 保留按钮自身的 hover 高亮），单击仍打开编辑窗
+            sb.bind("<Enter>", lambda e, i=i: self._ps_on_snippet_hover(i), add="+")
+            sb.bind("<Leave>", lambda e: self._ps_on_snippet_leave(), add="+")
+            self._ps_term_btns[i] = b
+            self._ps_snippet_btns[i] = sb
+
+    def _ps_refresh_term_buttons(self):
+        for i, b in self._ps_term_btns.items():
+            b.config(bg=ACCENT if i == self._ps_active else ENTRY)
+
+    def _ps_refresh_count_buttons(self):
+        for n, b in self._ps_count_btns.items():
+            b.config(bg=ACCENT if n == self._ps_count else ENTRY)
+
+    # 网格布局阈值（1500x900 默认窗口下 4 列单卡宽约 354px 仍可正常显示；
+    # 5 列约 280px 过窄，因此以 340px 为可用下限；高度下限保证终端可见行数）
+    _PS_MIN_CARD_W = 340
+    _PS_MIN_CELL_H = 200
+    _PS_FALLBACK_WH = (1462, 760)
+
+    def _ps_layout_for(self, n):
+        """按终端数量 + 容器尺寸算最优 (cols, rows)：优先多列（少行 → 终端更高、显示更多行），
+        保证单卡宽度 >= _PS_MIN_CARD_W 且高度 >= _PS_MIN_CELL_H；同一行数下取最少列
+        （单卡最宽、空格最少）。窗口拉伸/最大化会自动重排。"""
+        nc = max(1, min(12, int(n)))
+        try:
+            w = int(self._ps_hosts_container.winfo_width())
+            h = int(self._ps_hosts_container.winfo_height())
+        except Exception:
+            w, h = 0, 0
+        if w < 50 or h < 50:
+            w, h = self._PS_FALLBACK_WH
+        best = None
+        for rows in range(1, nc + 1):
+            cols = (nc + rows - 1) // rows
+            if (nc + cols - 1) // cols != rows:
+                continue  # 该 cols 实际行数更少，已在前面的 rows 检查过
+            cell_w = (w - 4 * cols) / cols      # 每格左右 padx=2
+            cell_h = (h - 4 * rows) / rows      # 每格上下 pady=2
+            if cell_w >= self._PS_MIN_CARD_W and cell_h >= self._PS_MIN_CELL_H:
+                return cols, rows
+            deficit = (max(0.0, self._PS_MIN_CARD_W - cell_w) / self._PS_MIN_CARD_W
+                       + max(0.0, self._PS_MIN_CELL_H - cell_h) / self._PS_MIN_CELL_H)
+            score = (deficit, rows)
+            if best is None or score < best[0]:
+                best = (score, cols, rows)
+        return best[1], best[2]
+
+    def _ps_apply_layout(self):
+        """按数量 + 容器尺寸把前 _ps_count 个终端平铺进网格，其余 grid_remove 隐藏
+        （保留已运行进程）；最后一行不满时用 columnspan 拉伸填满（可整除时）。"""
+        n = self._ps_count
+        cols, rows = self._ps_layout_for(n)
+        self._ps_last_layout = (cols, rows)
+        for c in range(13):
+            self._ps_hosts_container.columnconfigure(c, weight=0, uniform="")
+            self._ps_hosts_container.rowconfigure(c, weight=0, uniform="")
+        # uniform：同组列/行强制等宽等高，避免内容请求宽度差异导致列宽不均
+        for c in range(cols):
+            self._ps_hosts_container.columnconfigure(c, weight=1, uniform="pscol")
+        for r in range(rows):
+            self._ps_hosts_container.rowconfigure(r, weight=1, uniform="psrow")
+        last_count = n % cols or cols   # 最后一行终端个数（整除则=cols）
+        for i, t in enumerate(self._ps_terminals):
+            if i >= n:
+                t["cell"].grid_remove()
+                continue
+            r, c = divmod(i, cols)
+            if r == rows - 1 and last_count < cols and cols % last_count == 0:
+                span = cols // last_count
+                t["cell"].grid(row=r, column=c * span, columnspan=span,
+                               sticky="nsew", padx=2, pady=2)
+            else:
+                t["cell"].grid(row=r, column=c, sticky="nsew", padx=2, pady=2)
+
+    def _ps_on_hosts_resize(self, event=None):
+        """容器尺寸变化 → 防抖后重算最优行列并应用（窗口拉伸自动换布局）。"""
+        if getattr(self, "_ps_relayout_job", None):
+            try:
+                self.after_cancel(self._ps_relayout_job)
+            except Exception:
+                pass
+        self._ps_relayout_job = self.after(250, self._ps_relayout_if_needed)
+
+    def _ps_relayout_if_needed(self):
+        self._ps_relayout_job = None
+        if not self._ps_terminals:
+            return
+        cols, rows = self._ps_layout_for(self._ps_count)
+        if (cols, rows) != getattr(self, "_ps_last_layout", None):
+            self._ps_apply_layout()
+            self.after(50, self._ps_resize_visible)
+
+    def _ps_resize_visible(self):
+        """重刷所有可见终端的控制台窗口尺寸（数量/布局变化后调用，含重新显示被隐藏的终端）。"""
+        for i in range(self._ps_count):
+            t = self._ps_term(i)
+            if t and t["started"] and t["hwnd"]:
+                self._ps_resize(i)
+
+    def _ps_set_count(self, n):
+        """切换终端数量 1..12：增多复用/惰性追加，减少仅隐藏（保留已运行终端）。
+        修复：减少数量不再销毁进程，切回原数量（如 4→2→4）后终端 3/4 仍保留运行。"""
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            return
+        n = max(1, min(12, n))
+        if n == self._ps_count:
+            return
+        old = self._ps_count
+        if n < old:
+            # 减少数量：只隐藏多余终端，不销毁进程/状态，便于切回时恢复
+            for idx in range(n, old):
+                t = self._ps_term(idx)
+                if t:
+                    try:
+                        t["cell"].grid_remove()
+                    except Exception:
+                        pass
+            if self._ps_active >= n:
+                self._ps_active = n - 1
+        else:
+            # 增多数量：优先复用已存在的（可能隐藏）终端，不足再惰性新建
+            while len(self._ps_terminals) < n:
+                self._ps_terminals.append(self._ps_new_terminal(len(self._ps_terminals)))
+        self._ps_count = n
+        self._ps_rebuild_term_buttons()
+        self._ps_refresh_count_buttons()
+        self._ps_apply_layout()
+        self._ps_refresh_term_buttons()
+        # 布局变化后重刷各可见终端尺寸（重新显示被隐藏的终端也要撑满格子）
+        self.after(50, self._ps_resize_visible)
+        t = self._ps_term()
+        if t:
+            self._ps_status_var.set(t["status"])
+        self._save_config()
+
+    def _ps_switch(self, idx):
+        """切换/聚焦终端：未启动则惰性启动，已启动则刷尺寸+抢焦点。"""
+        if idx < 0 or idx >= self._ps_count:
+            return
+        self._ps_active = idx
+        self._ps_refresh_term_buttons()
+        t = self._ps_term()
+        if not t:
+            return
+        self._ps_status_var.set(t["status"])
+        if not t["started"]:
+            self._ps_start(idx)
+        else:
+            self._ps_resize(idx)
+            self.after(50, lambda: self._ps_activate(idx))
+
+    def _ps_start(self, idx=None, cwd=None, run_claude=False, run_codebuddy=False,
+                  run_agent=None):
+        """启动指定（默认激活）终端的 pwsh 新控制台并嵌入。
+        cwd 缺省取该终端记住的子项目路径（有效时），否则用户主目录；
+        run_claude/run_codebuddy/run_agent 指定启动时直接运行的 AI CLI
+        （claude/codebuddy/codex/opencode），退出后保留 PowerShell。"""
+        idx = self._ps_active if idx is None else idx
+        t = self._ps_term(idx)
+        if not t:
+            return
+        user32 = self._get_user32()
+        if t["hwnd"] and user32.IsWindow(t["hwnd"]):
+            self._ps_resize(idx)
+            return
+        self._ps_cleanup_terminal(idx, silent=True)
+
+        if not cwd:
+            saved = self._ps_paths[idx].strip() if idx < len(self._ps_paths) else ""
+            cwd = saved if (saved and os.path.isdir(saved)) else os.path.expanduser("~")
+        if not os.path.isdir(cwd):
+            cwd = os.path.expanduser("~")
+
+        before = self._ps_enum_console_windows()
+        exe = self._find_pwsh()
+        if not exe:
+            t["status"] = "⚠ 未找到 PowerShell（pwsh/powershell），请安装"
+            if idx == self._ps_active:
+                self._ps_status_var.set(t["status"])
+            return
+
+        CREATE_NEW_CONSOLE = 0x00000010
+        # Win11 把默认终端设为 Windows Terminal 时，直接起 pwsh/powershell 会经
+        # ConPTY 产出 CASCADIA_HOSTING_WINDOW_CLASS + PseudoConsoleWindow，而非可嵌入的
+        # ConsoleWindowClass → EnumWindows 找不到窗口、嵌入超时。用 conhost.exe 包一层
+        # 强制经典控制台窗口（Store 版 pwsh 与 MSI 版都适用）。
+        conhost = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                               "System32", "conhost.exe")
+        cmd = [conhost, exe, "-NoLogo"] if os.path.isfile(conhost) else [exe, "-NoLogo"]
+        # 每终端独立状态文件：claude hooks 通过 BJZY_TERM_STATE 定位并写状态
+        sf = t.get("state_file") or self._ps_state_file(idx)
+        try:
+            with open(sf, "w", encoding="utf-8") as f:
+                f.write("")
+        except Exception:
+            pass
+        t["state_file"] = sf
+        t["hook_state"] = ""
+        env = dict(os.environ)
+        env["BJZY_TERM_STATE"] = sf
+        agent = ("claude" if run_claude else
+                 "codebuddy" if run_codebuddy else (run_agent or ""))
+        if agent not in ("", "claude", "codebuddy", "codex", "opencode"):
+            agent = ""
+        if agent == "claude":
+            # PowerShell 单引号字符串转义：' → ''；Set-Location -LiteralPath 支持任意路径
+            esc = cwd.replace("'", "''")
+            # 为本次 claude 会话附加临时 --settings（仅本会话生效，不改用户全局配置）
+            # 其中的 hooks 把 claude 工作/完成/阻塞事件写入 BJZY_TERM_STATE 状态文件
+            hset = self._ps_hook_settings_path(idx)
+            if hset:
+                hset_esc = hset.replace("'", "''")
+                claude_inv = "& claude --settings '" + hset_esc + "' --permission-mode auto"
+            else:
+                claude_inv = "& claude --permission-mode auto"
+            ps_cmd = ("Set-Location -LiteralPath '" + esc + "'; "
+                      "if (Get-Command claude -ErrorAction SilentlyContinue) { "
+                      + claude_inv + " } "
+                      "else { Write-Host '[终端] 未找到 claude 命令，已进入项目目录，可手动运行 claude' }")
+            cmd += ["-NoExit", "-Command", ps_cmd]
+        elif agent:
+            esc = cwd.replace("'", "''")
+            ps_cmd = ("Set-Location -LiteralPath '" + esc + "'; "
+                      "if (Get-Command " + agent + " -ErrorAction SilentlyContinue) { "
+                      "& " + agent + " } "
+                      "else { Write-Host '[终端] 未找到 " + agent + " 命令，已进入项目目录，可手动运行 " + agent + "' }")
+            cmd += ["-NoExit", "-Command", ps_cmd]
+        try:
+            t["process"] = subprocess.Popen(
+                cmd, cwd=cwd, creationflags=CREATE_NEW_CONSOLE, env=env)
+        except Exception as e:
+            t["status"] = f"⚠ 启动失败：{e}"
+            if idx == self._ps_active:
+                self._ps_status_var.set(t["status"])
+            return
+
+        t["status"] = "正在启动终端…"
+        if idx == self._ps_active:
+            self._ps_status_var.set(t["status"])
+        self._ps_wait_console(before, tries_left=60, idx=idx)
+
+    def _ps_wait_console(self, before, tries_left, idx):
+        """轮询等待指定终端新建的控制台窗口出现（约 6s 超时）。"""
+        t = self._ps_term(idx)
+        if tries_left <= 0:
+            if t:
+                t["status"] = "⚠ 未检测到终端窗口，点「重启终端」重试"
+                if idx == self._ps_active:
+                    self._ps_status_var.set(t["status"])
+            return
+        hwnd = self._ps_find_new_console(before)
+        if hwnd:
+            self._ps_embed(hwnd, idx)
+            return
+        self.after(100, lambda: self._ps_wait_console(before, tries_left - 1, idx))
+
+    def _ps_embed(self, hwnd, idx):
+        """把控制台窗口 SetParent 进指定终端的宿主 Frame，并调整样式/大小/焦点。"""
+        t = self._ps_term(idx)
+        if not t:
+            return
+        user32 = self._get_user32()
+        kernel32 = ctypes.windll.kernel32
+
+        try:
+            t["host_frame"].update_idletasks()
+            host_hwnd = t["host_frame"].winfo_id()
+        except Exception:
+            t["status"] = "⚠ 获取宿主句柄失败"
+            if idx == self._ps_active:
+                self._ps_status_var.set(t["status"])
+            return
+
+        original_parent = user32.GetParent(hwnd)
+        old_style = user32.GetWindowLongW(hwnd, -16)
+        old_exstyle = user32.GetWindowLongW(hwnd, -20)
+
+        WS_CHILD = 0x40000000
+        WS_VISIBLE = 0x10000000
+        WS_CAPTION = 0x00C00000
+        WS_THICKFRAME = 0x00040000
+        WS_MAXIMIZEBOX = 0x00010000
+        WS_MINIMIZEBOX = 0x00020000
+        WS_POPUP = 0x80000000
+        WS_EX_APPWINDOW = 0x00040000
+
+        new_style = old_style & ~(WS_CAPTION | WS_THICKFRAME |
+                                  WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_POPUP)
+        new_style |= WS_CHILD | WS_VISIBLE
+        user32.SetWindowLongW(hwnd, -16, new_style)
+
+        new_exstyle = old_exstyle & ~WS_EX_APPWINDOW
+        user32.SetWindowLongW(hwnd, -20, new_exstyle)
+
+        kernel32.SetLastError(0)
+        result = user32.SetParent(hwnd, host_hwnd)
+        err = kernel32.GetLastError()
+        if not result and err:
+            user32.SetWindowLongW(hwnd, -16, old_style)
+            user32.SetWindowLongW(hwnd, -20, old_exstyle)
+            t["status"] = f"⚠ 嵌入失败（错误码 {err}）"
+            if idx == self._ps_active:
+                self._ps_status_var.set(t["status"])
+            return
+
+        SWP_FRAMECHANGED = 0x0020
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOZORDER = 0x0004
+        user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
+
+        t["hwnd"] = hwnd
+        t["host_hwnd"] = host_hwnd
+        t["orig_parent"] = original_parent
+        t["orig_style"] = old_style
+        t["orig_exstyle"] = old_exstyle
+        t["started"] = True
+
+        self._ps_resize(idx)
+        self._ps_set_utf8(idx)   # 先切 UTF-8 代码页，再设 CJK 字体（避免代码页切换重置字体）
+        self._ps_set_font(idx)
+        self._ps_set_background(idx)  # 应用背景/前景色（跟随主题或预设）
+        self._ps_activate(idx)
+        t["status"] = "✅ PowerShell 已就绪（点击终端区域输入）"
+        if idx == self._ps_active:
+            self._ps_status_var.set(t["status"])
+
+        # 启动焦点看门狗（防切走再切回卡死）+ Ctrl+V 粘贴钩子（全局单例）
+        self._ps_watchdog_active = True
+        if not self._ps_watchdog_id:
+            self._ps_start_focus_watchdog()
+        self._ps_start_key_hook()
+
+    def _ps_resize(self, idx=None):
+        """调整指定（默认激活）终端控制台窗口大小以填满宿主 Frame，并让字号随窗口缩放。"""
+        idx = self._ps_active if idx is None else idx
+        t = self._ps_term(idx)
+        if not t or not t["hwnd"]:
+            return
+        user32 = self._get_user32()
+        try:
+            if not user32.IsWindow(t["hwnd"]):
+                t["hwnd"] = None
+                return
+            t["host_frame"].update_idletasks()
+            rect = wintypes.RECT()
+            user32.GetClientRect(t["host_hwnd"], ctypes.byref(rect))
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            if w > 10 and h > 10:
+                # 字号随窗口缩放：目标约 80 列；变化时才重设（_ps_set_font 末尾会回call _ps_resize 拟合缓冲）
+                new_size = self._ps_auto_font_size(t)
+                if new_size and new_size != t.get("font_size"):
+                    self._ps_set_font(idx, size=new_size)
+                    return
+                SWP_NOZORDER = 0x0004
+                SWP_NOACTIVATE = 0x0010
+                user32.SetWindowPos(t["hwnd"], 0, 0, 0, w, h,
+                                    SWP_NOZORDER | SWP_NOACTIVATE)
+                self._ps_fit_buffer(idx)
+                # SetConsoleWindowInfo 会让 conhost 自改像素窗口「漂移」出宿主；再收一次
+                # 像素尺寸拉回宿主（SetWindowPos 不改 srWindow，不会抵消上面的同步）。
+                user32.SetWindowPos(t["hwnd"], 0, 0, 0, w, h,
+                                    SWP_NOZORDER | SWP_NOACTIVATE)
+        except Exception:
+            pass
+
+    def _ps_fit_buffer(self, idx):
+        """同步 conhost 可见窗口(srWindow)与屏幕缓冲到宿主 Frame 的实际像素尺寸。
+
+        只 SetWindowPos 会改像素窗口、不更新控制台 srWindow → 字符网格只渲染上半部分、
+        下面空一片（「隐形分割线」）。必须按字体单元尺寸把 srWindow 撑满；高度保留回滚
+        历史、底部锚定（提示符不跳回顶部），缩缓冲宽去掉水平滚动条。"""
+        t = self._ps_term(idx)
+        if not t or not t["hwnd"]:
+            return
+        user32 = self._get_user32()
+        k32 = self._ps_console_api()
+        hin = hout = None
+        try:
+            hin, hout = self._ps_attach_console(idx)
+            if not hout:
+                return
+            # 实际字体单元宽高（读回解析后的值，非设置时的 X=0/Y=size）
+            font = _CONSOLE_FONT_INFOEX()
+            font.cbSize = ctypes.sizeof(_CONSOLE_FONT_INFOEX)
+            if not k32.GetCurrentConsoleFontEx(hout, False, ctypes.byref(font)):
+                return
+            cw = int(font.dwFontSize.X) or max(1, int(font.dwFontSize.Y) // 2) or 8
+            ch = int(font.dwFontSize.Y) or 16
+            # 用宿主 Frame 的 client 尺寸（稳定），非 conhost 自身——后者 SetWindowPos
+            # 后异步更新，立即读会拿到旧的过大值导致缓冲反被撑大。
+            fr = wintypes.RECT()
+            user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr))
+            client_w = fr.right - fr.left
+            client_h = fr.bottom - fr.top
+            if client_w <= 0 or client_h <= 0:
+                return
+            # 缓冲高于窗口时 conhost 自绘竖向滚动条，占掉一部分宽度
+            vscroll = user32.GetSystemMetrics(2) or 17  # SM_CXVSCROLL
+            avail_w = max(1, client_w - vscroll)
+            cols = max(1, avail_w // cw)
+            rows = max(1, client_h // ch)
+            csbi = _CONSOLE_SCREEN_BUFFER_INFO()
+            if not k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(csbi)):
+                return
+            old_w = int(csbi.dwSize.X)
+            old_h = int(csbi.dwSize.Y)
+            new_h = max(old_h, rows)   # 高度保留回滚历史
+            # 扩大方向先扩缓冲（缓冲必须能容纳窗口），缩小方向先缩窗口再缩缓冲。
+            # 注意：Claude Code 等 TUI 用缓冲区宽度(dwSize.X)当"终端列数"渲染；
+            # 这里必须把缓冲宽压到和可见窗口一致，否则长行会溢出到右边被相邻终端盖住。
+            if cols > old_w or new_h > old_h:
+                k32.SetConsoleScreenBufferSize(hout, _PS_COORD(max(cols, old_w), new_h))
+            # 缩缓冲前先把光标收进目标范围：Claude 等 TUI 画满宽行后光标会停在
+            # 第 cols 列（== 新缓冲宽，越界），直接 SetConsoleScreenBufferSize 会失败
+            # → 缓冲宽永远缩不小 → 长行不换行溢出。
+            cur_x = int(csbi.dwCursorPosition.X)
+            cur_y = int(csbi.dwCursorPosition.Y)
+            if cur_x >= cols or cur_y >= new_h:
+                k32.SetConsoleCursorPosition(
+                    hout, _PS_COORD(min(cur_x, max(0, cols - 1)),
+                                    min(cur_y, max(0, new_h - 1))))
+            # 以「光标」为锚，而非旧 srWindow.Bottom：窗口要长大时（rows > 当前窗口行数），
+            # 锚在旧 Bottom 会把窗口钉死在旧行数 → 只填上半部分。光标贴窗口底部（正常终端
+            # 体验），上方缓冲不足则从顶部铺满。
+            cursor_y = int(csbi.dwCursorPosition.Y)
+            new_top = max(0, cursor_y - rows + 1)
+            new_bottom = min(new_top + rows - 1, new_h - 1)
+            new_top = max(0, new_bottom - rows + 1)
+            winrect = _SMALL_RECT(0, new_top, cols - 1, new_bottom)
+            ok_win = k32.SetConsoleWindowInfo(hout, True, ctypes.byref(winrect))
+            if not ok_win:
+                print(f"[PS] SetConsoleWindowInfo 失败 cols={cols} rows={rows}")
+            if cols < old_w:
+                ok_buf = k32.SetConsoleScreenBufferSize(hout, _PS_COORD(cols, new_h))
+                if not ok_buf:
+                    # 缩缓冲失败（窗口可能仍宽于目标列）：再收一次 srWindow 后重试
+                    k32.SetConsoleWindowInfo(hout, True, ctypes.byref(
+                        _SMALL_RECT(0, new_top, cols - 1, new_bottom)))
+                    ok_buf = k32.SetConsoleScreenBufferSize(hout, _PS_COORD(cols, new_h))
+                if not ok_buf:
+                    print(f"[PS] 缩缓冲宽失败 want_cols={cols} old_w={old_w}")
+            t["buf_cols"] = cols
+            csbi2 = _CONSOLE_SCREEN_BUFFER_INFO()
+            if k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(csbi2)):
+                got_w = int(csbi2.dwSize.X)
+                vis_w = int(csbi2.srWindow.Right) - int(csbi2.srWindow.Left) + 1
+                if got_w != cols or vis_w != cols:
+                    print(f"[PS] 缓冲宽未同步 got_buf={got_w} vis={vis_w} want={cols}")
+        except Exception as e:
+            print(f"[PS] 同步控制台窗口失败: {e}")
+        finally:
+            if hin:
+                k32.CloseHandle(hin)
+            if hout:
+                k32.CloseHandle(hout)
+            self._ps_detach_console()
+
+    def _ps_on_resize(self, idx):
+        self._ps_resize(idx)
+
+    def _ps_buffer_guard_schedule(self):
+        try:
+            self._ps_buffer_guard_job = self.after(1000, self._ps_buffer_guard_tick)
+        except Exception:
+            pass
+
+    def _ps_buffer_guard_tick(self):
+        """每 1s 巡检可见终端的 conhost 缓冲区宽度是否仍等于宿主列数；
+        被 claude/PowerShell 或异步窗口变化改宽时重新 _ps_fit_buffer 并拉回像素窗口，
+        防止长行不换行溢出到右侧被相邻终端盖住（xterm 的换行由可见宽度决定）。"""
+        self._ps_buffer_guard_job = None
+        try:
+            if getattr(self, "_ps_tab_active", False):
+                user32 = self._get_user32()
+                k32 = self._ps_console_api()
+                for i in range(int(getattr(self, "_ps_count", 0))):
+                    t = self._ps_term(i)
+                    if not t or not t.get("started") or not t.get("hwnd"):
+                        continue
+                    if not user32.IsWindow(t["hwnd"]):
+                        continue
+                    need_fit = False
+                    hin = hout = None
+                    try:
+                        hin, hout = self._ps_attach_console(i)
+                        if not hout:
+                            continue
+                        font = _CONSOLE_FONT_INFOEX()
+                        font.cbSize = ctypes.sizeof(_CONSOLE_FONT_INFOEX)
+                        if not k32.GetCurrentConsoleFontEx(hout, False, ctypes.byref(font)):
+                            continue
+                        cw = int(font.dwFontSize.X) or max(1, int(font.dwFontSize.Y) // 2) or 8
+                        fr = wintypes.RECT()
+                        user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr))
+                        client_w = fr.right - fr.left
+                        if client_w < 20:
+                            continue
+                        vscroll = user32.GetSystemMetrics(2) or 17
+                        want_cols = max(1, max(1, client_w - vscroll) // cw)
+                        csbi = _CONSOLE_SCREEN_BUFFER_INFO()
+                        if not k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(csbi)):
+                            continue
+                        buf_w = int(csbi.dwSize.X)
+                        win_w = int(csbi.srWindow.Right) - int(csbi.srWindow.Left) + 1
+                        if abs(buf_w - want_cols) > 1 or abs(win_w - want_cols) > 1:
+                            need_fit = True
+                    finally:
+                        if hin:
+                            k32.CloseHandle(hin)
+                        if hout:
+                            k32.CloseHandle(hout)
+                        self._ps_detach_console()
+                    if need_fit:
+                        self._ps_fit_buffer(i)
+                        fr2 = wintypes.RECT()
+                        user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr2))
+                        w = fr2.right - fr2.left
+                        h = fr2.bottom - fr2.top
+                        if w > 10 and h > 10:
+                            user32.SetWindowPos(t["hwnd"], 0, 0, 0, w, h,
+                                                0x0004 | 0x0010)
+        except Exception:
+            pass
+        self._ps_buffer_guard_schedule()
+
+    def _ps_activate(self, idx=None):
+        """给指定（默认激活）终端控制台窗口焦点，使其能接收键盘输入。"""
+        idx = self._ps_active if idx is None else idx
+        t = self._ps_term(idx)
+        if not t:
+            return
+        hwnd = t["hwnd"]
+        if not hwnd:
+            return
+        user32 = self._get_user32()
+        kernel32 = ctypes.windll.kernel32
+        if not user32.IsWindow(hwnd):
+            t["hwnd"] = None
+            return
+        attached = False
+        try:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+            cur_thread = kernel32.GetCurrentThreadId()
+            ps_thread = user32.GetWindowThreadProcessId(hwnd, None)
+            if cur_thread != ps_thread:
+                attached = bool(user32.AttachThreadInput(cur_thread, ps_thread, True))
+            user32.SetFocus(hwnd)
+            user32.SendMessageW(hwnd, 0x0007, 0, 0)  # WM_SETFOCUS
+            user32.SendMessageW(hwnd, 0x0006, 2, 0)  # WM_ACTIVATE
+            try:
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        finally:
+            if attached:
+                try:
+                    user32.AttachThreadInput(cur_thread, ps_thread, False)
+                except Exception:
+                    pass
+
+    _PS_FONT_SIZE = 14  # 控制台字号（像素高度，默认 16，改小更紧凑）
+    _PS_FONT_MIN = 13   # 字号随窗口缩放的上下限（像素高度；≥13 避免 CJK 小字号发虚看不清）
+    _PS_FONT_MAX = 22
+    _PS_TARGET_COLS = 80  # 自适应字号的"目标列数"：约 80 列一屏
+    _PS_BG_PRESETS = [    # 控制台背景色预设：("配置值", "显示名")
+        ("auto", "跟随主题"),
+        ("#000000", "纯黑"),
+        ("#1e1e1e", "深灰"),
+        ("#0d1117", "蓝黑"),
+        ("#0a1929", "深蓝"),
+        ("#0d1f17", "深绿"),
+        ("#1a0f0a", "深棕"),
+        ("#ffffff", "纯白"),
+    ]
+
+    def _ps_console_api(self):
+        """配置并返回 kernel32 的控制台 API（附加/字体/输入注入）。"""
+        k32 = ctypes.windll.kernel32
+        if getattr(k32, "_ps_console_configured", False):
+            return k32
+        k32.AttachConsole.argtypes = [wintypes.DWORD]
+        k32.AttachConsole.restype = wintypes.BOOL
+        k32.FreeConsole.restype = wintypes.BOOL
+        k32.GetConsoleWindow.restype = wintypes.HWND
+        k32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.SetCurrentConsoleFontEx.argtypes = [
+            wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(_CONSOLE_FONT_INFOEX)]
+        k32.SetCurrentConsoleFontEx.restype = wintypes.BOOL
+        k32.GetCurrentConsoleFontEx.argtypes = [
+            wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(_CONSOLE_FONT_INFOEX)]
+        k32.GetCurrentConsoleFontEx.restype = wintypes.BOOL
+        k32.WriteConsoleInputW.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_INPUT_RECORD), wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD)]
+        k32.WriteConsoleInputW.restype = wintypes.BOOL
+        k32.GetConsoleScreenBufferInfo.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_CONSOLE_SCREEN_BUFFER_INFO)]
+        k32.GetConsoleScreenBufferInfo.restype = wintypes.BOOL
+        k32.SetConsoleScreenBufferSize.argtypes = [wintypes.HANDLE, _PS_COORD]
+        k32.SetConsoleScreenBufferSize.restype = wintypes.BOOL
+        k32.SetConsoleWindowInfo.argtypes = [
+            wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(_SMALL_RECT)]
+        k32.SetConsoleWindowInfo.restype = wintypes.BOOL
+        k32.SetConsoleCursorPosition.argtypes = [wintypes.HANDLE, _PS_COORD]
+        k32.SetConsoleCursorPosition.restype = wintypes.BOOL
+        k32.GetConsoleScreenBufferInfoEx.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_CONSOLE_SCREEN_BUFFER_INFOEX)]
+        k32.GetConsoleScreenBufferInfoEx.restype = wintypes.BOOL
+        k32.SetConsoleScreenBufferInfoEx.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_CONSOLE_SCREEN_BUFFER_INFOEX)]
+        k32.SetConsoleScreenBufferInfoEx.restype = wintypes.BOOL
+        k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+        k32.GetModuleHandleW.restype = ctypes.c_void_p
+        k32.GetCurrentThreadId.restype = wintypes.DWORD
+        k32.SetConsoleOutputCP.argtypes = [wintypes.UINT]
+        k32.SetConsoleOutputCP.restype = wintypes.BOOL
+        k32.SetConsoleCP.argtypes = [wintypes.UINT]
+        k32.SetConsoleCP.restype = wintypes.BOOL
+        k32._ps_console_configured = True
+        return k32
+
+    def _ps_attach_console(self, idx=None):
+        """附加到指定（默认激活）终端进程的 console，返回 (hIn, hOut)；失败 (None, None)。
+        调用后必须 _ps_detach_console() 释放（GUI 进程本身无 console，附加/释放无副作用）。"""
+        t = self._ps_term(idx)
+        hwnd = t["hwnd"] if t else None
+        user32 = self._get_user32()
+        if not hwnd or not user32.IsWindow(hwnd):
+            return None, None
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return None, None
+        k32 = self._ps_console_api()
+        if not k32.AttachConsole(pid.value):
+            # 宿主进程若自带控制台（从 cmd/PowerShell/python.exe 启动），AttachConsole
+            # 会失败；先脱离自身控制台再重试，否则所有控制台 API 调用都会静默失效
+            # （字体/缓冲宽度都改不了 → 终端长行不换行）。
+            k32.FreeConsole()
+            if not k32.AttachConsole(pid.value):
+                return None, None
+        GENERIC_READ = 0x80000000
+        GENERIC_WRITE = 0x40000000
+        FILE_SHARE_READ = 0x1
+        FILE_SHARE_WRITE = 0x2
+        OPEN_EXISTING = 3
+        share = FILE_SHARE_READ | FILE_SHARE_WRITE
+        hin = k32.CreateFileW("CONIN$", GENERIC_READ | GENERIC_WRITE, share,
+                              None, OPEN_EXISTING, 0, None)
+        hout = k32.CreateFileW("CONOUT$", GENERIC_READ | GENERIC_WRITE, share,
+                               None, OPEN_EXISTING, 0, None)
+        return hin, hout
+
+    def _ps_detach_console(self):
+        ctypes.windll.kernel32.FreeConsole()
+
+    def _ps_set_font(self, idx=None, size=None):
+        """把指定终端控制台字号改为 size px（缺省用已存字号/默认 14），并刷新窗口尺寸。"""
+        idx = self._ps_active if idx is None else idx
+        t = self._ps_term(idx)
+        if not t or not t["hwnd"]:
+            return
+        if size is None:
+            if getattr(self, "_ps_font_mode", "auto") == "fixed":
+                size = int(getattr(self, "_ps_font_size", self._PS_FONT_SIZE))
+            else:
+                size = t.get("font_size") or self._PS_FONT_SIZE
+        t["font_size"] = size
+        k32 = self._ps_console_api()
+        hin = hout = None
+        try:
+            hin, hout = self._ps_attach_console(idx)
+            if not hout:
+                return
+            font = _CONSOLE_FONT_INFOEX()
+            font.cbSize = ctypes.sizeof(_CONSOLE_FONT_INFOEX)
+            font.dwFontSize.X = 0
+            font.dwFontSize.Y = size
+            font.FontFamily = 0
+            font.FontWeight = 400  # FW_NORMAL
+            # 经典 conhost 单选一个字体、没有逐字回退（不像 Windows Terminal/DirectWrite
+            # 或 Linux xterm/Xft），所以必须用同时覆盖中文 + 符号图标的等宽字体；
+            # 新宋体/SimSun 缺 Claude Code 用的 ⏺⎿✻ 等符号 → 图标显示不全。
+            # 优先尝试装了的「中文 + 图标」等宽字体（Sarasa/Maple/Noto CJK Mono），
+            # 再回退系统自带 CJK 字体；SetCurrentConsoleFontEx 对未安装字体返回失败，
+            # 成功即停，因此未安装时行为与原来一致。自定义字体（_ps_font_face）最优先。
+            faces = []
+            custom = (getattr(self, "_ps_font_face", "") or "").strip()
+            if custom:
+                faces.append(custom)
+            faces.extend((
+                "Sarasa Mono SC", "Sarasa Term SC", "等距更纱黑体 SC",
+                "更纱黑体 Mono SC", "Maple Mono NF CN", "Maple Mono CN",
+                "Noto Sans Mono CJK SC",
+                "新宋体", "NSimSun", "宋体", "SimSun", "黑体", "SimHei",
+            ))
+            for face in dict.fromkeys(faces):
+                font.FaceName = face
+                if k32.SetCurrentConsoleFontEx(hout, False, ctypes.byref(font)):
+                    break
+        except Exception as e:
+            print(f"[PS] 设置字体失败: {e}")
+        finally:
+            if hin:
+                k32.CloseHandle(hin)
+            if hout:
+                k32.CloseHandle(hout)
+            self._ps_detach_console()
+            self._ps_resize(idx)
+
+    def _ps_set_utf8(self, idx=None):
+        """把终端控制台「输出」代码页设为 UTF-8（65001）。中文 Windows 控制台默认 GBK(936)，
+        Claude Code 等按 UTF-8 输出的 CLI 在此控制台里回复会乱码；只改输出 CP（等效 chcp 65001），
+        不改输入 CP——输入 CP 65001 会干扰 WriteConsoleInputW 注入中文（粘贴乱码）。"""
+        t = self._ps_term(idx)
+        if not t or not t["hwnd"]:
+            return
+        k32 = self._ps_console_api()
+        hin = hout = None
+        try:
+            hin, hout = self._ps_attach_console(idx)
+            if not hout:
+                return
+            k32.SetConsoleOutputCP(65001)
+        except Exception as e:
+            print(f"[PS] 设置 UTF-8 代码页失败: {e}")
+        finally:
+            if hin:
+                k32.CloseHandle(hin)
+            if hout:
+                k32.CloseHandle(hout)
+            self._ps_detach_console()
+
+    def _ps_target_cols_for(self):
+        """每终端目标列数：手动设置 >0 用之；否则按终端数量自适应（越多列数越少，字号保持可读）。"""
+        if getattr(self, "_ps_target_cols", 0) > 0:
+            return self._ps_target_cols
+        n = max(1, getattr(self, "_ps_count", 1))
+        return max(40, min(220, int(round(130 / (n ** 0.5)))))
+
+    def _ps_auto_font_size(self, t):
+        """按宿主 Frame 宽度 + 字号模式算目标字号，clamp 到 [MIN, MAX]。
+        固定模式返回固定字号；自适应模式按「目标列数」缩放（列数随终端数量自适应）。
+        布局未完成（宽 < 50）返回 None，保持当前字号。"""
+        if getattr(self, "_ps_font_mode", "auto") == "fixed":
+            size = int(getattr(self, "_ps_font_size", self._PS_FONT_SIZE))
+            return max(self._PS_FONT_MIN, min(self._PS_FONT_MAX, size))
+        try:
+            w = t["host_frame"].winfo_width()
+        except Exception:
+            w = 0
+        if w < 50:
+            return None
+        cols = self._ps_target_cols_for()
+        if cols <= 0:
+            cols = 80
+        # CJK 全角字体的半角格宽 ≈ 字高的一半（中文占 2 格）→ 列数 ≈ 2*w/字高；
+        # 旧公式 w/cols 把字高当格宽，算出的字号只有正确值一半（9~11px 发虚看不清）。
+        size = int(round(2 * w / cols))
+        return max(self._PS_FONT_MIN, min(self._PS_FONT_MAX, size))
+
+    def _ps_resolve_bg(self):
+        """解析当前背景色：'auto' → 当前主题 CANVAS 色，否则校验 #rrggbb。"""
+        bg = getattr(self, "_ps_bg", "auto")
+        if bg == "auto":
+            try:
+                return self._app_themes[self._app_theme.get()].get("CANVAS", CANVAS)
+            except Exception:
+                return CANVAS
+        if isinstance(bg, str) and len(bg) == 7 and bg[0] == "#":
+            return bg
+        return CANVAS
+
+    @staticmethod
+    def _ps_hex_to_colorref(h):
+        h = h.lstrip("#")
+        return _COLORREF(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 0)
+
+    @staticmethod
+    def _ps_fg_for_bg(bg):
+        """按背景亮度返回可读前景色（暗底白字/亮底黑字）。"""
+        try:
+            r, g, b = int(bg[1:3], 16), int(bg[3:5], 16), int(bg[5:7], 16)
+        except Exception:
+            return "#f0f0f0"
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+        return "#f0f0f0" if lum < 140 else "#1a1a1a"
+
+    def _ps_set_background(self, idx=None):
+        """把指定终端控制台背景/默认前景色设为当前配置（ColorTable[0]/[7]）。"""
+        idx = self._ps_active if idx is None else idx
+        t = self._ps_term(idx)
+        if not t or not t["hwnd"]:
+            return
+        bg = self._ps_resolve_bg()
+        fg = self._ps_fg_for_bg(bg)
+        k32 = self._ps_console_api()
+        hin = hout = None
+        try:
+            hin, hout = self._ps_attach_console(idx)
+            if not hout:
+                return
+            info = _CONSOLE_SCREEN_BUFFER_INFOEX()
+            info.cbSize = ctypes.sizeof(_CONSOLE_SCREEN_BUFFER_INFOEX)
+            if not k32.GetConsoleScreenBufferInfoEx(hout, ctypes.byref(info)):
+                return
+            info.ColorTable[0] = self._ps_hex_to_colorref(bg)
+            info.ColorTable[7] = self._ps_hex_to_colorref(fg)
+            k32.SetConsoleScreenBufferInfoEx(hout, ctypes.byref(info))
+        except Exception as e:
+            print(f"[PS] 设置背景色失败: {e}")
+        finally:
+            if hin:
+                k32.CloseHandle(hin)
+            if hout:
+                k32.CloseHandle(hout)
+            self._ps_detach_console()
+
+    def _ps_apply_bg(self):
+        """应用当前背景色配置到所有已启动终端 + 持久化。"""
+        self._ps_bg = self._ps_bg_var.get()
+        self._save_config()
+        for i in range(self._ps_count):
+            t = self._ps_term(i)
+            if t and t.get("started") and t.get("hwnd"):
+                self._ps_set_background(i)
+
+    def _ps_show_bg_menu(self):
+        """弹出背景色预设菜单（跟随主题 + 7 档预设）。"""
+        menu = tk.Menu(self, tearoff=0)
+        for val, name in self._PS_BG_PRESETS:
+            menu.add_radiobutton(label=name, variable=self._ps_bg_var,
+                                 value=val, command=self._ps_apply_bg)
+        try:
+            x = self._ps_bg_btn.winfo_rootx()
+            y = self._ps_bg_btn.winfo_rooty() + self._ps_bg_btn.winfo_height()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _ps_apply_font(self):
+        """字体/字号设置变化后：强制重刷所有已启动终端（字体族也可能变了）。"""
+        for i in range(self._ps_count):
+            t = self._ps_term(i)
+            if t and t.get("started") and t.get("hwnd"):
+                t["font_size"] = None  # 强制 _ps_resize 走 _ps_set_font 重设字体
+                self._ps_resize(i)
+
+    def _ps_open_settings(self):
+        """打开 PowerShell 终端设置窗：字号模式/固定字号/目标列数 + 背景色。"""
+        win = getattr(self, "_ps_settings_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            win.focus_force()
+            return
+        win = tk.Toplevel(self)
+        win.title("PowerShell 终端设置")
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        win.transient(self)
+        self._ps_settings_win = win
+
+        mode_var = tk.StringVar(value=getattr(self, "_ps_font_mode", "auto"))
+        fixed_var = tk.IntVar(value=int(getattr(self, "_ps_font_size", 14)))
+        auto_cols_var = tk.BooleanVar(value=(getattr(self, "_ps_target_cols", 0) <= 0))
+        cols_var = tk.IntVar(value=(getattr(self, "_ps_target_cols", 0) if getattr(self, "_ps_target_cols", 0) > 0
+                                    else self._ps_target_cols_for()))
+        bg_var = tk.StringVar(value=getattr(self, "_ps_bg", "auto"))
+        face_var = tk.StringVar(value=getattr(self, "_ps_font_face", ""))
+        wt_var = tk.BooleanVar(value=bool(getattr(self, "_ps_claude_in_wt", False)))
+
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill=tk.BOTH, expand=True, padx=16, pady=12)
+
+        # ── 字号 ──
+        tk.Label(body, text="🔤 字号", bg=BG, fg=TEXT,
+                 font=("Microsoft YaHei UI", 10, "bold")).grid(
+                 row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        tk.Radiobutton(body, text="自动适应窗口（按终端数量调整列数，字号保持可读）",
+                       variable=mode_var, value="auto", bg=BG, fg=TEXT,
+                       selectcolor=ENTRY, activebackground=BG, activeforeground=TEXT,
+                       anchor="w", font=("Microsoft YaHei UI", 9)).grid(
+                       row=1, column=0, columnspan=2, sticky="w")
+        tk.Radiobutton(body, text="固定字号", variable=mode_var, value="fixed",
+                       bg=BG, fg=TEXT, selectcolor=ENTRY, activebackground=BG,
+                       activeforeground=TEXT, anchor="w",
+                       font=("Microsoft YaHei UI", 9)).grid(
+                       row=2, column=0, columnspan=2, sticky="w")
+
+        # 固定字号 slider（9~22 px）
+        fixed_row = tk.Frame(body, bg=BG)
+        fixed_row.grid(row=3, column=0, columnspan=2, sticky="w", padx=(24, 0), pady=(2, 0))
+        tk.Label(fixed_row, text="字号(px):", bg=BG, fg=DIM,
+                 font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        tk.Label(fixed_row, textvariable=fixed_var, bg=BG, fg=TEXT,
+                 font=("Microsoft YaHei UI", 8, "bold"), width=3).pack(side=tk.LEFT, padx=(4, 0))
+        tk.Scale(fixed_row, from_=9, to=22, resolution=1, orient=tk.HORIZONTAL,
+                 variable=fixed_var, length=180, bg=BG, fg=TEXT, troughcolor=ENTRY,
+                 highlightthickness=0, showvalue=0).pack(side=tk.LEFT, padx=(4, 0))
+
+        # 目标列数（自动模式）：默认「自动按窗口数量」，取消勾选则手动指定
+        cols_row = tk.Frame(body, bg=BG)
+        cols_row.grid(row=4, column=0, columnspan=2, sticky="w", padx=(24, 0), pady=(2, 0))
+        tk.Checkbutton(cols_row, text="自动按窗口数量", variable=auto_cols_var,
+                       bg=BG, fg=TEXT, selectcolor=ENTRY, activebackground=BG,
+                       activeforeground=TEXT,
+                       font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        tk.Label(cols_row, text="每终端列数:", bg=BG, fg=DIM,
+                 font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT, padx=(8, 0))
+        tk.Label(cols_row, textvariable=cols_var, bg=BG, fg=TEXT,
+                 font=("Microsoft YaHei UI", 8, "bold"), width=3).pack(side=tk.LEFT, padx=(2, 0))
+        tk.Scale(cols_row, from_=40, to=220, resolution=5, orient=tk.HORIZONTAL,
+                 variable=cols_var, length=180, bg=BG, fg=TEXT, troughcolor=ENTRY,
+                 highlightthickness=0, showvalue=0).pack(side=tk.LEFT, padx=(4, 0))
+
+        # ── 字体（空=自动：优先含符号图标的等宽 CJK 字体，如 Sarasa Mono SC）──
+        tk.Label(body, text="🔤 字体", bg=BG, fg=TEXT,
+                 font=("Microsoft YaHei UI", 10, "bold")).grid(
+                 row=5, column=0, columnspan=2, sticky="w", pady=(12, 2))
+        face_row = tk.Frame(body, bg=BG)
+        face_row.grid(row=6, column=0, columnspan=2, sticky="w")
+        tk.Label(face_row, text="字体名:", bg=BG, fg=DIM,
+                 font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT)
+        face_entry = tk.Entry(face_row, textvariable=face_var, bg=ENTRY, fg=TEXT,
+                              insertbackground=TEXT, relief=tk.FLAT, width=24,
+                              font=("Microsoft YaHei UI", 8))
+        face_entry.pack(side=tk.LEFT, padx=(4, 0), ipady=2)
+        tk.Label(face_row, text="留空自动（推荐装 Sarasa Mono SC / Maple Mono NF CN）",
+                 bg=BG, fg=DIM, font=("Microsoft YaHei UI", 7)).pack(
+                 side=tk.LEFT, padx=(6, 0))
+
+        # ── Claude 启动方式 ──
+        tk.Label(body, text="🚀 Claude 启动方式", bg=BG, fg=TEXT,
+                 font=("Microsoft YaHei UI", 10, "bold")).grid(
+                 row=7, column=0, columnspan=2, sticky="w", pady=(12, 2))
+        tk.Checkbutton(
+            body,
+            text="双击路径用 Windows Terminal 运行 Claude（推荐：图标完整、自动换行）",
+            variable=wt_var, bg=BG, fg=TEXT, selectcolor=ENTRY,
+            activebackground=BG, activeforeground=TEXT,
+            font=("Microsoft YaHei UI", 8)).grid(
+            row=8, column=0, columnspan=2, sticky="w")
+
+        # ── 背景色 ──
+        tk.Label(body, text="🎨 背景色", bg=BG, fg=TEXT,
+                 font=("Microsoft YaHei UI", 10, "bold")).grid(
+                 row=9, column=0, columnspan=2, sticky="w", pady=(12, 4))
+        bg_row = tk.Frame(body, bg=BG)
+        bg_row.grid(row=10, column=0, columnspan=2, sticky="w")
+        for i, (val, name) in enumerate(self._PS_BG_PRESETS):
+            tk.Radiobutton(bg_row, text=name, variable=bg_var, value=val,
+                           bg=BG, fg=TEXT, selectcolor=ENTRY, activebackground=BG,
+                           activeforeground=TEXT,
+                           font=("Microsoft YaHei UI", 8)).grid(
+                           row=i // 3, column=i % 3, sticky="w", padx=(0, 10), pady=1)
+
+        def _pick_bg():
+            cur = bg_var.get()
+            color = colorchooser.askcolor(
+                color=cur if (isinstance(cur, str) and cur.startswith("#")) else "#0d1117",
+                title="选择背景色")
+            if color and color[1]:
+                bg_var.set(color[1].lower())
+
+        tk.Button(bg_row, text="自定义…", command=_pick_bg, bg=ENTRY, fg=TEXT,
+                  relief=tk.FLAT, font=("Microsoft YaHei UI", 8), cursor="hand2",
+                  padx=8).grid(row=len(self._PS_BG_PRESETS) // 3,
+                               column=len(self._PS_BG_PRESETS) % 3, sticky="w",
+                               padx=(0, 10), pady=1)
+
+        # ── 按钮 ──
+        btn_row = tk.Frame(win, bg=BG)
+        btn_row.pack(fill=tk.X, padx=16, pady=(0, 12))
+
+        def _apply():
+            self._ps_font_mode = mode_var.get()
+            self._ps_font_size = int(fixed_var.get())
+            self._ps_target_cols = 0 if auto_cols_var.get() else int(cols_var.get())
+            self._ps_font_face = face_var.get().strip()
+            self._ps_claude_in_wt = bool(wt_var.get())
+            self._ps_bg = bg_var.get()
+            # 同步顶部「🎨 背景」按钮绑定的变量，避免旧值覆盖
+            if hasattr(self, "_ps_bg_var"):
+                self._ps_bg_var.set(bg_var.get())
+            self._save_config()
+            self._ps_apply_font()
+            for i in range(self._ps_count):
+                t = self._ps_term(i)
+                if t and t.get("started") and t.get("hwnd"):
+                    self._ps_set_background(i)
+            win.destroy()
+            self._ps_settings_win = None
+
+        def _reset():
+            mode_var.set("auto")
+            fixed_var.set(14)
+            auto_cols_var.set(True)
+            cols_var.set(80)
+            face_var.set("")
+            wt_var.set(False)
+            bg_var.set("auto")
+
+        RoundedButton(btn_row, text="恢复默认", command=_reset, bg="#454b63", fg="white",
+                      relief=tk.FLAT, cursor="hand2",
+                      font=("Microsoft YaHei UI", 9), padx=10).pack(side=tk.LEFT)
+        RoundedButton(btn_row, text="应用", command=_apply, bg=ACCENT, fg="white",
+                      relief=tk.FLAT, cursor="hand2",
+                      font=("Microsoft YaHei UI", 9), padx=14).pack(side=tk.RIGHT)
+
+        try:
+            win.geometry(f"+{self.winfo_rootx() + 120}+{self.winfo_rooty() + 120}")
+        except Exception:
+            pass
+        win.grab_set()
+        win.focus_force()
+
+    def _ps_rename_terminal(self, idx):
+        """重命名终端（按钮显示名），留空恢复默认「终端 N」。"""
+        t = self._ps_term(idx)
+        if not t:
+            return
+        old = self._ps_names[idx] if idx < len(self._ps_names) else ""
+        new = simpledialog.askstring(
+            f"终端 {idx + 1} 名称",
+            "给这个终端起个名字（如 BMS调试、网口），留空恢复默认：",
+            initialvalue=old, parent=self)
+        if new is None:
+            return
+        new = new.strip()
+        if idx >= len(self._ps_names):
+            self._ps_names.extend([""] * (idx + 1 - len(self._ps_names)))
+        self._ps_names[idx] = new
+        self._ps_rebuild_term_buttons()
+        self._save_config()
+
+    def _ps_paste_text(self, text, idx=None):
+        """把给定文本注入到指定（默认持焦点）终端（等价于把该文本 Ctrl+V 进去）。"""
+        target = self._ps_focused_terminal() if idx is None else idx
+        t = self._ps_term(target)
+        if not t or not t["hwnd"]:
+            return
+        if not text:
+            return
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        k32 = self._ps_console_api()
+        hin = hout = None
+        try:
+            hin, hout = self._ps_attach_console(target)
+            if not hin:
+                return
+            records = []
+            for ch in text:
+                if ch == "\n":
+                    ch = "\r"  # 换行 → VK_RETURN
+                for down in (True, False):
+                    r = _INPUT_RECORD()
+                    r.EventType = 0x0001  # KEY_EVENT
+                    ke = r.KeyEvent
+                    ke.bKeyDown = down
+                    ke.wRepeatCount = 1
+                    ke.dwControlKeyState = 0
+                    if ch == "\r":
+                        ke.wVirtualKeyCode = 0x0D  # VK_RETURN
+                        ke.UnicodeChar = "\r"
+                    elif ch == "\t":
+                        ke.wVirtualKeyCode = 0x09  # VK_TAB
+                        ke.UnicodeChar = "\t"
+                    else:
+                        ke.wVirtualKeyCode = 0
+                        ke.UnicodeChar = ch
+                    records.append(r)
+            if not records:
+                return
+            arr = (_INPUT_RECORD * len(records))(*records)
+            written = wintypes.DWORD()
+            k32.WriteConsoleInputW(hin, arr, len(records), ctypes.byref(written))
+        except Exception as e:
+            print(f"[PS] 粘贴失败: {e}")
+        finally:
+            if hin:
+                k32.CloseHandle(hin)
+            if hout:
+                k32.CloseHandle(hout)
+            self._ps_detach_console()
+
+    def _ps_paste_clipboard(self):
+        """把剪贴板文本注入到当前持焦点的终端（等价于 Ctrl+V）。"""
+        try:
+            text = self.clipboard_get()
+        except Exception:
+            return
+        self._ps_paste_text(text)
+
+    # ── 常用文本片段（每终端独立一套，每个片段一个 .txt 文本文件）──
+
+    def _ps_snippet_dir(self, idx):
+        """返回终端 idx 的片段 .txt 存放目录。"""
+        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ps_snippets")
+        return os.path.join(base, f"终端{idx+1}")
+
+    def _ps_load_snippets(self, idx):
+        """从磁盘 .txt 读回终端 idx 的片段列表 [{name,text}]（文件名即名称）。"""
+        d = self._ps_snippet_dir(idx)
+        out = []
+        if os.path.isdir(d):
+            try:
+                for fn in sorted(os.listdir(d)):
+                    if not fn.lower().endswith(".txt"):
+                        continue
+                    p = os.path.join(d, fn)
+                    try:
+                        with open(p, "r", encoding="utf-8-sig") as f:
+                            text = f.read()
+                    except Exception:
+                        text = ""
+                    out.append({"name": fn[:-4], "text": text})
+            except Exception:
+                pass
+        return out
+
+    def _ps_save_snippets(self, idx):
+        """把终端 idx 的片段列表落盘：一个片段一个 .txt（文件名=名称），并删除已移除的旧文件。"""
+        d = self._ps_snippet_dir(idx)
+        try:
+            os.makedirs(d, exist_ok=True)
+            for fn in os.listdir(d):
+                if fn.lower().endswith(".txt"):
+                    try:
+                        os.remove(os.path.join(d, fn))
+                    except Exception:
+                        pass
+        except Exception:
+            return
+        for i, it in enumerate(self._ps_snippets[idx]):
+            name = (it.get("name") or "").strip()
+            if not name:
+                name = f"片段{i+1}"
+            safe = "".join(c for c in name if c not in '\\/:*?"<>|').strip() or f"片段{i+1}"
+            p = os.path.join(d, safe + ".txt")
+            n = 2
+            while os.path.exists(p):
+                p = os.path.join(d, f"{safe}_{n}.txt")
+                n += 1
+            try:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(it.get("text", ""))
+            except Exception:
+                pass
+
+    def _ps_open_snippets(self, idx):
+        """打开指定终端的「常用文本片段」编辑窗（BJYZ 风格：PanedWindow 左右分栏，
+        左侧列表 + 顶部搜索实时过滤，右侧名称/内容编辑 + 防抖自动保存）。
+        双击片段直接粘贴到终端；打开期间暂停焦点看门狗，避免抢走输入光标。"""
+        if idx < 0 or idx >= 12:
+            return
+        win = getattr(self, "_ps_snippet_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            return
+        # 打开前从磁盘 .txt 刷新该终端片段（一个片段一个文本文件）
+        self._ps_snippets[idx] = self._ps_load_snippets(idx)
+        win = tk.Toplevel(self)
+        win.title(f"终端 {idx+1} 常用文本片段")
+        win.geometry("780x500")
+        win.configure(bg=BG)
+        win.transient(self)
+        self._ps_snippet_win = win
+        self._ps_snippet_open = True   # 暂停焦点看门狗，防止抢走 Text 输入光标
+
+        st = {"cur": None, "save_job": None, "search_job": None, "loading": False}
+        lb_map = {}   # listbox 显示行 -> 真实片段 index
+
+        def _snippets():
+            return self._ps_snippets[idx]
+
+        def _label(it):
+            name = (it.get("name") or "").strip()
+            if not name:
+                name = (it.get("text") or "").splitlines()[0].strip() if it.get("text") else ""
+            return (name[:40] + "…") if len(name) > 40 else (name or "(空)")
+
+        def _flush_cur(save=True):
+            c = st["cur"]
+            if c is None or not (0 <= c < len(_snippets())):
+                return
+            it = _snippets()[c]
+            it["name"] = name_var.get().strip()
+            it["text"] = txt.get("1.0", "end-1c")
+            if save:
+                self._ps_save_snippets(idx)
+
+        def _close():
+            _flush_cur(save=True)
+            for k in ("save_job", "search_job"):
+                if st.get(k):
+                    try:
+                        self.after_cancel(st[k])
+                    except Exception:
+                        pass
+            self._ps_snippet_open = False
+            self._ps_snippet_win = None
+            win.destroy()
+
+        def _match(it):
+            q = search_var.get().strip()
+            kws = [k.lower() for k in q.split()] if q else []
+            if not kws:
+                return True
+            hay = ((it.get("name") or "") + "\n" + (it.get("text") or "")).lower()
+            return all(kw in hay for kw in kws)
+
+        def _refresh_list():
+            _flush_cur(save=True)
+            lb.delete(0, tk.END)
+            lb_map.clear()
+            for i, it in enumerate(_snippets()):
+                if _match(it):
+                    lb.insert(tk.END, _label(it))
+                    lb_map[lb.size() - 1] = i
+            search_count_var.set(f"{len(lb_map)} 条" if search_var.get().strip() else "")
+            c = st["cur"]
+            sel_line = None
+            for line, real in lb_map.items():
+                if real == c:
+                    sel_line = line
+                    break
+            if sel_line is not None:
+                lb.selection_set(sel_line)
+                lb.see(sel_line)
+            elif lb.size() > 0:
+                lb.selection_set(0)
+                lb.see(0)
+
+        def _refresh_cur_label():
+            c = st["cur"]
+            if c is None:
+                return
+            for line, real in lb_map.items():
+                if real == c:
+                    lb.delete(line)
+                    lb.insert(line, _label(_snippets()[c]))
+                    break
+
+        def _load_cur():
+            c = st["cur"]
+            st["loading"] = True
+            name_var.set("")
+            txt.delete("1.0", tk.END)
+            if c is not None and 0 <= c < len(_snippets()):
+                it = _snippets()[c]
+                name_var.set(it.get("name", ""))
+                txt.insert("1.0", it.get("text", ""))
+            txt.edit_modified(False)
+            st["loading"] = False
+
+        def _on_select(event=None):
+            sel = lb.curselection()
+            if not sel:
+                return
+            _flush_cur(save=True)
+            st["cur"] = lb_map.get(sel[0])
+            _load_cur()
+            txt.focus_set()
+
+        def _do_save():
+            st["save_job"] = None
+            _flush_cur(save=True)
+            _refresh_cur_label()
+            import time
+            save_state_lbl.config(text=f"已自动保存 {time.strftime('%H:%M:%S')}")
+
+        def _schedule_save():
+            if st["loading"]:
+                return
+            if st["save_job"]:
+                try:
+                    self.after_cancel(st["save_job"])
+                except Exception:
+                    pass
+            save_state_lbl.config(text="• 编辑中…")
+            st["save_job"] = self.after(1500, _do_save)
+
+        def _on_modified(event=None):
+            txt.edit_modified(False)
+            _schedule_save()
+
+        def _on_name_change(*a):
+            _schedule_save()
+
+        def _do_search():
+            st["search_job"] = None
+            _refresh_list()
+
+        def _search_debounce():
+            if st.get("search_job"):
+                try:
+                    self.after_cancel(st["search_job"])
+                except Exception:
+                    pass
+            st["search_job"] = self.after(300, _do_search)
+
+        def _add():
+            _flush_cur(save=True)
+            _snippets().append({"name": "", "text": ""})
+            st["cur"] = len(_snippets()) - 1
+            self._ps_save_snippets(idx)
+            _refresh_list()
+            _load_cur()
+            name_entry.focus_set()
+
+        def _delete():
+            c = st["cur"]
+            if c is None or not (0 <= c < len(_snippets())):
+                return
+            del _snippets()[c]
+            self._ps_save_snippets(idx)
+            st["cur"] = None
+            _refresh_list()
+            _load_cur()
+
+        def _paste():
+            _flush_cur(save=True)
+            text = txt.get("1.0", "end-1c")
+            if text.strip():
+                self._ps_paste_text(text, idx)
+
+        def _on_dbl(event=None):
+            sel = lb.curselection()
+            if not sel:
+                return
+            _flush_cur(save=True)
+            st["cur"] = lb_map.get(sel[0])
+            _load_cur()
+            it = _snippets()[st["cur"]]
+            if it.get("text", "").strip():
+                self._ps_paste_text(it.get("text", ""), idx)
+
+        # ── PanedWindow 左右分栏（可拖拽调宽）──
+        paned = tk.PanedWindow(win, orient=tk.HORIZONTAL, bg=BORDER,
+                               sashwidth=3, sashrelief=tk.FLAT, opaqueresize=True)
+        paned.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+        left = tk.Frame(paned, bg=PANEL)
+        paned.add(left, minsize=180, width=250, stretch="never")
+        right = tk.Frame(paned, bg=BG)
+        paned.add(right, minsize=360, stretch="always")
+
+        # ── 左侧：标题 + 搜索 + 工具条 + 列表 ──
+        left.rowconfigure(3, weight=1)
+        left.columnconfigure(0, weight=1)
+        hdr = tk.Frame(left, bg=PANEL)
+        hdr.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+        tk.Label(hdr, text="📝 片段", bg=PANEL, fg=TEXT,
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(side=tk.LEFT)
+
+        search_row = tk.Frame(left, bg=PANEL)
+        search_row.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 2))
+        search_var = tk.StringVar()
+        search_var.trace_add("write", lambda *a: _search_debounce())
+        s_e = tk.Entry(search_row, textvariable=search_var, bg=ENTRY, fg=TEXT,
+                       insertbackground=TEXT, relief=tk.FLAT,
+                       font=("Microsoft YaHei UI", 8))
+        s_e.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
+        s_e.bind("<Return>", lambda e: _do_search())
+        search_count_var = tk.StringVar(value="")
+        tk.Label(search_row, textvariable=search_count_var, bg=PANEL, fg=DIM,
+                 font=("Microsoft YaHei UI", 7), width=10, anchor="e").pack(side=tk.LEFT, padx=(4, 0))
+
+        tb = tk.Frame(left, bg=PANEL)
+        tb.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 2))
+        RoundedButton(tb, text="+ 片段", command=_add, bg=GREEN, fg="white",
+                      relief=tk.FLAT, cursor="hand2",
+                      font=("Microsoft YaHei UI", 8, "bold"), padx=6).pack(side=tk.LEFT, padx=(0, 3))
+        RoundedButton(tb, text="🗑 删除", command=_delete, bg="#454b63", fg="white",
+                      relief=tk.FLAT, cursor="hand2",
+                      font=("Microsoft YaHei UI", 8), padx=6).pack(side=tk.LEFT, padx=3)
+
+        tree_outer = tk.Frame(left, bg=PANEL)
+        tree_outer.grid(row=3, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        tree_outer.rowconfigure(0, weight=1)
+        tree_outer.columnconfigure(0, weight=1)
+        lb = tk.Listbox(tree_outer, bg=ENTRY, fg=TEXT, relief=tk.FLAT,
+                        selectbackground=ACCENT, selectforeground="white",
+                        activestyle="none", highlightthickness=0,
+                        font=("Microsoft YaHei UI", 9))
+        lb_sb = ttk.Scrollbar(tree_outer, command=lb.yview)
+        lb.configure(yscrollcommand=lb_sb.set)
+        lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        lb_sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # ── 右侧：工具条（保存状态 + 粘贴）+ 名称 + 内容 ──
+        right.rowconfigure(4, weight=1)
+        right.columnconfigure(0, weight=1)
+        toolbar = tk.Frame(right, bg=BG)
+        toolbar.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 2))
+        save_state_lbl = tk.Label(toolbar, text="", bg=BG, fg=DIM,
+                                  font=("Microsoft YaHei UI", 7))
+        save_state_lbl.pack(side=tk.LEFT)
+        RoundedButton(toolbar, text="粘贴到终端", command=_paste, bg=ACCENT, fg="white",
+                      relief=tk.FLAT, cursor="hand2",
+                      font=("Microsoft YaHei UI", 8, "bold"), padx=10).pack(side=tk.RIGHT)
+
+        tk.Label(right, text="名称（可重命名）", bg=BG, fg=DIM,
+                 font=("Microsoft YaHei UI", 8)).grid(row=1, column=0, sticky="w", padx=8, pady=(0, 2))
+        name_var = tk.StringVar()
+        name_var.trace_add("write", _on_name_change)
+        name_entry = tk.Entry(right, textvariable=name_var, bg=ENTRY, fg=TEXT,
+                              insertbackground=TEXT, relief=tk.FLAT,
+                              font=("Microsoft YaHei UI", 9))
+        name_entry.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 4))
+
+        tk.Label(right, text="内容（编辑后自动保存）", bg=BG, fg=DIM,
+                 font=("Microsoft YaHei UI", 8)).grid(row=3, column=0, sticky="w", padx=8, pady=(0, 2))
+        body = tk.Frame(right, bg=CARD)
+        body.grid(row=4, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        txt = tk.Text(body, bg=CARD, fg=TEXT, insertbackground=TEXT, relief=tk.FLAT,
+                      wrap="none", undo=True, font=("Consolas", 10), padx=6, pady=6)
+        t_sb = ttk.Scrollbar(body, command=txt.yview)
+        txt.configure(yscrollcommand=t_sb.set)
+        txt.grid(row=0, column=0, sticky="nsew")
+        t_sb.grid(row=0, column=1, sticky="ns")
+
+        lb.bind("<<ListboxSelect>>", _on_select)
+        lb.bind("<Double-Button-1>", _on_dbl)
+        txt.bind("<<Modified>>", _on_modified)
+
+        _refresh_list()
+        if _snippets():
+            st["cur"] = lb_map.get(0, 0)
+            _load_cur()
+        win.protocol("WM_DELETE_WINDOW", _close)
+        # 给窗口焦点，让输入光标可见
+        win.after(50, lambda: (win.focus_force(), txt.focus_set()))
+
+    # ── 片段按钮 hover 浮层：弹列表，双击直接粘贴到对应终端 ──
+
+    def _ps_cancel_hover_jobs(self):
+        """取消 hover 弹出/关闭的两个防抖 after，防止旧任务在浮层已关后误触发。"""
+        for attr in ("_ps_hover_job", "_ps_hover_close_job"):
+            j = getattr(self, attr, None)
+            if j:
+                try:
+                    self.after_cancel(j)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def _ps_on_snippet_hover(self, idx):
+        """鼠标移入片段按钮：150ms 防抖后弹出该终端的片段列表浮层。"""
+        self._ps_cancel_hover_jobs()
+        self._ps_hover_job = self.after(150, lambda: self._ps_show_snippet_popup(idx))
+
+    def _ps_on_snippet_leave(self):
+        """鼠标移出片段按钮：延迟关闭浮层（若期间进入浮层会被复检拦截）。"""
+        self._ps_schedule_popup_close()
+
+    def _ps_popup_enter(self, event=None):
+        """鼠标进入浮层：立即取消即将关闭的延迟，让用户能在列表里操作。"""
+        if self._ps_hover_close_job:
+            try:
+                self.after_cancel(self._ps_hover_close_job)
+            except Exception:
+                pass
+            self._ps_hover_close_job = None
+
+    def _ps_popup_leave(self, event=None):
+        """鼠标移出浮层：延迟关闭（复检确认真的离开后才关）。"""
+        self._ps_schedule_popup_close()
+
+    def _ps_schedule_popup_close(self):
+        self._ps_cancel_hover_jobs()
+        self._ps_hover_close_job = self.after(300, self._ps_close_popup_if_outside)
+
+    def _ps_point_in_popup(self, px, py):
+        pop = self._ps_hover_popup
+        if pop is None or not pop.winfo_exists():
+            return False
+        x0, y0 = pop.winfo_rootx(), pop.winfo_rooty()
+        return x0 <= px <= x0 + pop.winfo_width() and y0 <= py <= y0 + pop.winfo_height()
+
+    def _ps_close_popup_if_outside(self):
+        """复检鼠标真实位置：仍在浮层或片段按钮内则暂不关，否则关闭。
+        用坐标复检而非 Enter/Leave，是因为 Tk 的 Leave 在鼠标进入子控件时也会触发，
+        单靠事件会误判成“已移出”。"""
+        self._ps_hover_close_job = None
+        pop = self._ps_hover_popup
+        if pop is None or not pop.winfo_exists():
+            return
+        try:
+            px, py = self.winfo_pointerx(), self.winfo_pointery()
+            if self._ps_point_in_popup(px, py):
+                self._ps_hover_close_job = self.after(300, self._ps_close_popup_if_outside)
+                return
+            idx = self._ps_hover_popup_idx
+            btn = self._ps_snippet_btns.get(idx)
+            if btn is not None and btn.winfo_exists():
+                bx0, by0 = btn.winfo_rootx(), btn.winfo_rooty()
+                if bx0 <= px <= bx0 + btn.winfo_width() and \
+                        by0 <= py <= by0 + btn.winfo_height():
+                    self._ps_hover_close_job = self.after(300, self._ps_close_popup_if_outside)
+                    return
+        except Exception:
+            pass
+        self._ps_close_snippet_popup()
+
+    def _ps_close_snippet_popup(self):
+        """关闭片段 hover 浮层并清空引用。"""
+        self._ps_cancel_hover_jobs()
+        pop = self._ps_hover_popup
+        self._ps_hover_popup = None
+        self._ps_hover_popup_idx = None
+        if pop is not None:
+            try:
+                pop.destroy()
+            except Exception:
+                pass
+
+    def _ps_paste_when_ready(self, idx, text, tries=20):
+        """终端就绪后把 text 粘贴进去；未启动时每 300ms 重试（最多 tries 次），
+        适配刚点击数量/切换后 conhost 窗口还在异步创建的情况。"""
+        t = self._ps_term(idx)
+        user32 = self._get_user32()
+        if t and t["hwnd"] and user32.IsWindow(t["hwnd"]):
+            self._ps_paste_text(text, idx)
+            return
+        if tries > 0:
+            self.after(300, lambda: self._ps_paste_when_ready(idx, text, tries - 1))
+
+    def _ps_show_snippet_popup(self, idx):
+        """在片段按钮正下方弹出该终端的片段列表浮层；双击列表项直接粘贴到该终端。"""
+        btn = self._ps_snippet_btns.get(idx)
+        if btn is None:
+            return
+        # 同一终端浮层已在显示则不再重建
+        if self._ps_hover_popup is not None and self._ps_hover_popup_idx == idx \
+                and self._ps_hover_popup.winfo_exists():
+            return
+        self._ps_close_snippet_popup()
+
+        self._ps_snippets[idx] = self._ps_load_snippets(idx)
+        snippets = self._ps_snippets[idx]
+
+        try:
+            btn.update_idletasks()
+            x = btn.winfo_rootx()
+            y = btn.winfo_rooty() + btn.winfo_height() + 2
+        except Exception:
+            return
+
+        w = 300
+        est_h = min(46 + min(max(1, len(snippets)), 10) * 22 + 8, 300)
+        sh = self.winfo_screenheight()
+        sw = self.winfo_screenwidth()
+        if y + est_h > sh:
+            y = btn.winfo_rooty() - est_h - 2
+        if x + w > sw:
+            x = max(0, sw - w - 4)
+
+        pop = tk.Toplevel(self)
+        pop.overrideredirect(True)
+        pop.attributes("-topmost", True)
+        pop.configure(bg=CARD)
+        pop.withdraw()
+        self._ps_hover_popup = pop
+        self._ps_hover_popup_idx = idx
+
+        hdr = tk.Frame(pop, bg=PANEL)
+        hdr.pack(fill=tk.X, padx=6, pady=(6, 2))
+        tk.Label(hdr, text=f"📝 终端 {idx + 1} 片段", bg=PANEL, fg=TEXT,
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side=tk.LEFT)
+        RoundedButton(hdr, text="✎ 编辑", bg=ACCENT, fg="white", relief=tk.FLAT,
+                      cursor="hand2", font=("Microsoft YaHei UI", 8), padx=8,
+                      command=lambda: (self._ps_close_snippet_popup(),
+                                       self._ps_open_snippets(idx))).pack(side=tk.RIGHT)
+
+        body = tk.Frame(pop, bg=CARD)
+        body.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        lb = tk.Listbox(body, bg=ENTRY, fg=TEXT, relief=tk.FLAT,
+                        selectbackground=ACCENT, selectforeground="white",
+                        activestyle="none", highlightthickness=0,
+                        font=("Microsoft YaHei UI", 9))
+        lb_sb = ttk.Scrollbar(body, command=lb.yview)
+        lb.configure(yscrollcommand=lb_sb.set)
+        lb.grid(row=0, column=0, sticky="nsew")
+        lb_sb.grid(row=0, column=1, sticky="ns")
+
+        lb_map = {}
+
+        def _label(it):
+            name = (it.get("name") or "").strip()
+            if not name:
+                name = (it.get("text") or "").splitlines()[0].strip() if it.get("text") else ""
+            return (name[:40] + "…") if len(name) > 40 else (name or "(空)")
+
+        for i, it in enumerate(snippets):
+            lb.insert(tk.END, _label(it))
+            lb_map[lb.size() - 1] = i
+        if not snippets:
+            lb.insert(tk.END, "（暂无片段，点右上角「✎ 编辑」新建）")
+
+        def _on_dbl(event=None):
+            sel = lb.curselection()
+            if not sel:
+                return
+            real = lb_map.get(sel[0])
+            if real is None:
+                return
+            it = snippets[real]
+            text = (it.get("text") or "").strip()
+            self._ps_close_snippet_popup()
+            if text:
+                # 激活对应终端（未启动则启动），就绪后自动粘贴到该终端输入位置
+                self._ps_switch(idx)
+                self._ps_paste_when_ready(idx, text)
+
+        lb.bind("<Double-Button-1>", _on_dbl)
+        pop.bind("<Enter>", self._ps_popup_enter)
+        pop.bind("<Leave>", self._ps_popup_leave)
+
+        pop.geometry(f"{w}x{est_h}+{x}+{y}")
+        pop.deiconify()
+
+    def _ps_start_key_hook(self):
+        """启动 WH_KEYBOARD_LL 钩子线程，捕获 Ctrl+V / Shift+Insert 触发粘贴。
+        钩子回调只置位 _ps_paste_requested（不调 Tk），主线程 after 轮询消费。"""
+        if self._ps_hook_alive:
+            return
+        self._ps_hook_alive = True
+        self._ps_paste_requested = False
+        try:
+            t = self._ps_term()
+            h = (t["host_hwnd"] or t["hwnd"]) if t else None
+            self._ps_toplevel_hwnd = self._get_user32().GetAncestor(
+                h or self.winfo_id(), 2)  # GA_ROOT
+        except Exception:
+            self._ps_toplevel_hwnd = self.winfo_id()
+        th = threading.Thread(target=self._ps_hook_thread, daemon=True,
+                              name="ps-key-hook")
+        th.start()
+        if not getattr(self, "_ps_poll_started", False):
+            self._ps_poll_started = True
+            self._ps_poll_paste()
+
+    def _ps_hook_thread(self):
+        user32 = self._get_user32()
+        k32 = self._ps_console_api()
+        HOOKPROC = ctypes.WINFUNCTYPE(
+            ctypes.c_longlong, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        self._ps_hook_callback = HOOKPROC(self._ps_low_level_key_proc)
+        self._ps_hook_handle = user32.SetWindowsHookExW(
+            13, self._ps_hook_callback, k32.GetModuleHandleW(None), 0)  # WH_KEYBOARD_LL
+        self._ps_hook_thread_id = k32.GetCurrentThreadId()
+        msg = _MSG()
+        while self._ps_hook_alive:
+            r = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if r <= 0:
+                break
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        if self._ps_hook_handle:
+            user32.UnhookWindowsHookEx(self._ps_hook_handle)
+            self._ps_hook_handle = None
+
+    def _ps_low_level_key_proc(self, nCode, wParam, lParam):
+        if nCode == 0:  # HC_ACTION
+            try:
+                kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                if wParam in (0x0100, 0x0104):  # WM_KEYDOWN / WM_SYSKEYDOWN
+                    user32 = self._get_user32()
+                    ctrl = (user32.GetAsyncKeyState(0x11) & 0x8000) != 0
+                    shift = (user32.GetAsyncKeyState(0x10) & 0x8000) != 0
+                    is_paste = (kb.vkCode == 0x56 and ctrl) or \
+                               (kb.vkCode == 0x2D and shift)
+                    if is_paste and self._ps_hook_should_handle():
+                        self._ps_paste_requested = True
+                        return 1  # 吞掉本次按键，避免重复粘贴
+            except Exception:
+                pass
+        return self._get_user32().CallNextHookEx(
+            self._ps_hook_handle, nCode, wParam, lParam)
+
+    def _ps_hook_should_handle(self):
+        """仅当主窗口前台 + PowerShell 页签可见 + 存在已嵌入终端时才拦截。"""
+        if not any(t["hwnd"] for t in self._ps_terminals):
+            return False
+        if not getattr(self, "_ps_tab_active", False):
+            return False
+        top = getattr(self, "_ps_toplevel_hwnd", None)
+        if not top:
+            return False
+        try:
+            return self._get_user32().GetForegroundWindow() == top
+        except Exception:
+            return False
+
+    def _ps_poll_paste(self):
+        """主线程轮询钩子置位的粘贴请求，消费后执行粘贴。"""
+        if getattr(self, "_ps_paste_requested", False):
+            self._ps_paste_requested = False
+            if self._ps_tab_active and any(
+                    t["hwnd"] for t in self._ps_terminals):
+                self._ps_paste_clipboard()
+        self.after(60, self._ps_poll_paste)
+
+    def _ps_start_focus_watchdog(self):
+        """焦点看门狗：每 200ms 检查鼠标所停终端的控制台是否仍持键盘焦点。
+        修复「切到别的窗口再切回，PowerShell 卡住不能输入」：切走后 conhost 子窗口
+        丢焦点且不会自动抢回（原生子窗口点击不一定触发 WM_MOUSEACTIVATE 复位），
+        这里在鼠标停留在某终端区域、且焦点不在该控制台时主动 SetFocus 抢回。"""
+        if not getattr(self, "_ps_watchdog_active", False):
+            return
+        if getattr(self, "_ps_snippet_open", False):
+            # 片段窗打开期间暂停抢焦点，避免 Text 输入框光标被抢走
+            self._ps_watchdog_id = self.after(200, self._ps_start_focus_watchdog)
+            return
+        user32 = self._get_user32()
+        if not any(t["hwnd"] and user32.IsWindow(t["hwnd"])
+                   for t in self._ps_terminals):
+            # 所有终端均未嵌入/已被清理，停止看门狗
+            self._ps_watchdog_active = False
+            return
+        try:
+            tab_text = self._notebook.tab(self._notebook.select(), "text").strip()
+        except Exception:
+            tab_text = ""
+        if tab_text == "🖥 PowerShell":
+            try:
+                px = self.winfo_pointerx()
+                py = self.winfo_pointery()
+                for i, t in enumerate(self._ps_terminals):
+                    if not t["hwnd"] or not user32.IsWindow(t["hwnd"]):
+                        continue
+                    frame = t["host_frame"]
+                    fx, fy = frame.winfo_rootx(), frame.winfo_rooty()
+                    fw = max(frame.winfo_width(), 1)
+                    fh = max(frame.winfo_height(), 1)
+                    if fx <= px <= fx + fw and fy <= py <= fy + fh:
+                        # 焦点在别的线程/窗口时 GetFocus() 返回 0（falsy），说明控制台
+                        # 已持焦点或焦点已移走；只有本线程某控件抢了焦点才需要抢回。
+                        focused = user32.GetFocus()
+                        if focused and focused != t["hwnd"]:
+                            self._ps_activate(i)
+                        break
+            except Exception:
+                pass
+        self._ps_watchdog_id = self.after(200, self._ps_start_focus_watchdog)
+
+    def _ps_stop_focus_watchdog(self):
+        """停止焦点看门狗。"""
+        self._ps_watchdog_active = False
+        wid = getattr(self, "_ps_watchdog_id", None)
+        if wid:
+            try:
+                self.after_cancel(wid)
+            except Exception:
+                pass
+            self._ps_watchdog_id = None
+
+    def _ps_restart(self):
+        """重启激活终端。"""
+        self._ps_cleanup_terminal(self._ps_active, silent=True)
+        self._ps_start(self._ps_active)
+
+    def _ps_cleanup_terminal(self, idx, silent=False):
+        """终止/释放单个终端控制台（重启某终端或减少数量时调用）。"""
+        t = self._ps_term(idx)
+        if not t:
+            return
+        user32 = self._get_user32()
+        hwnd = t["hwnd"]
+        if hwnd and user32.IsWindow(hwnd):
+            try:
+                if t["orig_parent"] is not None:
+                    user32.SetParent(hwnd, t["orig_parent"])
+                if t["orig_style"] is not None:
+                    user32.SetWindowLongW(hwnd, -16, t["orig_style"])
+                if t["orig_exstyle"] is not None:
+                    user32.SetWindowLongW(hwnd, -20, t["orig_exstyle"])
+                user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            except Exception:
+                pass
+        if t["process"] and t["process"].poll() is None:
+            try:
+                t["process"].terminate()
+            except Exception:
+                pass
+        t["hwnd"] = None
+        t["process"] = None
+        t["host_hwnd"] = None
+        t["orig_parent"] = None
+        t["orig_style"] = None
+        t["orig_exstyle"] = None
+        t["started"] = False
+        t["status"] = "未启动"
+
+    def _ps_cleanup(self, silent=False):
+        """终止/释放全部终端控制台（程序关闭时调用）。"""
+        self._ps_stop_focus_watchdog()
+        ljob = getattr(self, "_ps_light_job", None)
+        if ljob:
+            try:
+                self.after_cancel(ljob)
+            except Exception:
+                pass
+            self._ps_light_job = None
+        bjob = getattr(self, "_ps_buffer_guard_job", None)
+        if bjob:
+            try:
+                self.after_cancel(bjob)
+            except Exception:
+                pass
+            self._ps_buffer_guard_job = None
+        for idx in range(len(self._ps_terminals)):
+            self._ps_cleanup_terminal(idx, silent=silent)
+
+
+
+def main():
+    if os.name != "nt":
+        print("此版本仅支持 Windows。macOS / Linux 请用各自目录下的版本。")
+        sys.exit(1)
+    app = PowerShellTerminalApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

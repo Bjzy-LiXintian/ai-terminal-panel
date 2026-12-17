@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+config.json
+config.json.tmp
+.DS_Store
+ps_snippets/

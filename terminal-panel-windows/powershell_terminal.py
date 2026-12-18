@@ -479,6 +479,9 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_light_states = [""] * 12
         self._ps_light_phase = False
         self._ps_light_job = None
+        self._ps_border_phase = 0.0
+        self._ps_border_last = time.time()
+        self._ps_border_job = None
         self._ps_bg = "auto"
         self._ps_font_mode = "auto"
         self._ps_font_size = 14
@@ -495,10 +498,6 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_hover_close_job = None
         self._ps_relayout_job = None
         self._ps_last_layout = None
-        # 活跃置顶：活跃 claude 终端排前，未运行 claude / 不活跃的排后
-        self._ps_auto_sort = True
-        self._ps_last_order = None
-        self._ps_sort_last_apply = 0.0
         # 本目录同步按钮（Syncthing REST API，绿=已同步到所有电脑 / 红=有电脑未同步）
         self._dir_sync_btn = None
         self._dir_sync_job = None            # 轮询 after 句柄
@@ -595,8 +594,6 @@ class PowerShellTerminalApp(tk.Tk):
         if isinstance(ps_font_face, str):
             self._ps_font_face = ps_font_face.strip()
         self._ps_claude_in_wt = bool(data.get("powershell_claude_in_wt", False))
-        if isinstance(data.get("powershell_terminal_auto_sort"), bool):
-            self._ps_auto_sort = data["powershell_terminal_auto_sort"]
 
     def _save_config(self):
         try:
@@ -625,7 +622,6 @@ class PowerShellTerminalApp(tk.Tk):
                 "powershell_terminal_target_cols": getattr(self, "_ps_target_cols", 0),
                 "powershell_terminal_font_face": getattr(self, "_ps_font_face", ""),
                 "powershell_claude_in_wt": bool(getattr(self, "_ps_claude_in_wt", False)),
-                "powershell_terminal_auto_sort": bool(getattr(self, "_ps_auto_sort", True)),
             })
             tmp = self._config_file + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -663,12 +659,6 @@ class PowerShellTerminalApp(tk.Tk):
             font=("Microsoft YaHei UI", 8, "bold"), padx=10, pady=2,
             cursor="hand2")
         self._dir_sync_btn.pack(side=tk.LEFT, padx=(12, 0))
-        self._ps_sort_btn = RoundedButton(
-            bar, text="⇅ 活跃置顶",
-            bg=ACCENT if getattr(self, "_ps_auto_sort", True) else ENTRY,
-            fg="white", relief=tk.FLAT, font=("Microsoft YaHei UI", 8),
-            padx=8, pady=2, cursor="hand2", command=self._ps_toggle_auto_sort)
-        self._ps_sort_btn.pack(side=tk.LEFT, padx=(8, 0))
         self._ps_bg_var = tk.StringVar(value=getattr(self, "_ps_bg", "auto"))
         self._ps_bg_btn = RoundedButton(
             bar, text="🎨 背景", bg=ENTRY, fg="white", relief=tk.FLAT,
@@ -723,6 +713,7 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_apply_layout()
         self._ps_refresh_term_buttons()
         self._ps_light_schedule()
+        self._ps_border_schedule(self._PS_BORDER_IDLE_MS)
         self._ps_buffer_guard_schedule()
         self.after(300, lambda: self._ps_start(0))
         self._dir_sync_start()
@@ -1468,8 +1459,12 @@ class PowerShellTerminalApp(tk.Tk):
         cell = tk.Frame(self._ps_hosts_container, bg=CARD)
         cell.rowconfigure(2, weight=1)
         cell.columnconfigure(0, weight=1)
+        # 完成后沿终端外圈跑的绿色边框动画画布（最先创建 → 位于其他子控件下层，不挡点击）
+        border = tk.Canvas(cell, bg=CARD, highlightthickness=0, bd=0, takefocus=0)
+        border.place(x=1, y=1, relwidth=1, width=-2, relheight=1, height=-2)
+        border.bind("<Configure>", lambda e, i=idx: self._ps_border_draw(i))
         hdr = tk.Frame(cell, bg=CARD)
-        hdr.grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 1))
+        hdr.grid(row=0, column=0, sticky="ew", padx=6, pady=(4, 1))
         # 状态灯（圆灯）：左键循环 无→进行中(绿红闪)→完成(绿)→问题(红)；右键直接选
         light = tk.Canvas(hdr, width=18, height=18, bg=CARD,
                           highlightthickness=0, cursor="hand2")
@@ -1508,14 +1503,14 @@ class PowerShellTerminalApp(tk.Tk):
         edit_b.pack(side=tk.RIGHT, padx=(4, 0))
         edit_b.bind("<Button-1>", lambda e, i=idx: self._ps_pick_project_path(i))
         host = tk.Frame(cell, bg=CARD)
-        host.grid(row=2, column=0, sticky="nsew")
+        host.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 4))
         t = {"cell": cell, "note_label": note, "path_label": path_lbl,
-             "light": light,
+             "light": light, "border": border,
              "host_frame": host,
              "host_hwnd": None, "hwnd": None, "process": None,
              "orig_parent": None, "orig_style": None, "orig_exstyle": None,
              "status": "未启动", "started": False, "font_size": None,
-             "agent": "", "hook_state": "", "last_active_ts": 0.0}
+             "agent": "", "hook_state": ""}
         host.bind("<Configure>", lambda e, i=idx: self._ps_on_resize(i))
         host.bind("<Button-1>", lambda e, i=idx: self._ps_activate(i))
         self._ps_refresh_note_text(t, idx)
@@ -1529,32 +1524,155 @@ class PowerShellTerminalApp(tk.Tk):
     _PS_LIGHT_RED = "#e74c3c"
     _PS_LIGHT_OFF = "#4a5066"
     _PS_LIGHT_ORDER = ["", "ongoing", "done", "issue"]
-    _PS_HOOK_SCRIPT = '''import json, os, sys
-state_path = os.environ.get("BJZY_TERM_STATE")
-if not state_path:
-    sys.exit(0)
-event = sys.argv[1] if len(sys.argv) > 1 else ""
-state = ""
-if event in ("working", "done", "blocked", "idle"):
-    state = event
-elif event == "notification":
-    try:
-        payload = json.load(sys.stdin)
-    except Exception:
-        payload = {}
-    nt = str(payload.get("notification_type") or payload.get("type") or "")
-    if nt in ("permission_prompt", "elicitation_dialog"):
-        state = "blocked"
-if not state:
-    sys.exit(0)
-try:
-    tmp = state_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(state)
-    os.replace(tmp, state_path)
-except Exception:
-    pass
-'''
+    # 完成后外圈跑马灯绿色边框（track=底轨暗绿，run=绕圈亮绿）
+    _PS_BORDER_TRACK = "#1c7a47"
+    _PS_BORDER_RUN = "#8dffbf"
+    _PS_BORDER_W = 4
+    _PS_BORDER_MS = 16
+    _PS_BORDER_IDLE_MS = 100
+    _PS_BORDER_LAP_S = 3.2
+
+    def _ps_border_schedule(self, delay=None):
+        try:
+            if getattr(self, "_ps_border_job", None):
+                try:
+                    self.after_cancel(self._ps_border_job)
+                except Exception:
+                    pass
+            self._ps_border_job = self.after(
+                self._PS_BORDER_MS if delay is None else delay,
+                self._ps_border_tick)
+        except Exception:
+            self._ps_border_job = None
+
+    def _ps_border_kick(self):
+        """状态切到 done 时立即唤醒动画循环，避免等待空闲轮询间隔。"""
+        try:
+            if getattr(self, "_ps_border_job", None):
+                try:
+                    self.after_cancel(self._ps_border_job)
+                except Exception:
+                    pass
+            self._ps_border_job = self.after(0, self._ps_border_tick)
+        except Exception:
+            pass
+
+    def _ps_border_tick(self):
+        self._ps_border_job = None
+        active = False
+        try:
+            terms = getattr(self, "_ps_terminals", None) or []
+            n = min(int(getattr(self, "_ps_count", 1)), len(terms))
+            states = getattr(self, "_ps_light_states", []) or []
+            done = [i for i in range(n)
+                    if i < len(states) and states[i] == "done"]
+            active = bool(done)
+            if active:
+                now = time.time()
+                last = float(getattr(self, "_ps_border_last", now) or now)
+                dt = max(0.0, min(0.1, now - last))
+                self._ps_border_last = now
+                self._ps_border_phase = (
+                    float(getattr(self, "_ps_border_phase", 0.0))
+                    + dt / self._PS_BORDER_LAP_S) % 1.0
+                for i in done:
+                    self._ps_border_draw(i, terms[i])
+            else:
+                self._ps_border_last = time.time()
+        except Exception:
+            pass
+        self._ps_border_schedule(self._PS_BORDER_MS if active
+                                 else self._PS_BORDER_IDLE_MS)
+
+    def _ps_border_draw(self, idx, t=None):
+        """done（完成）状态：终端外圈绿色底轨 + 顺时针绕圈跑的亮绿线段。"""
+        if t is None:
+            terms = getattr(self, "_ps_terminals", None) or []
+            if idx < 0 or idx >= len(terms):
+                return
+            t = terms[idx]
+        c = t.get("border")
+        if c is None:
+            return
+        try:
+            st = (self._ps_light_states[idx]
+                  if idx < len(self._ps_light_states) else "")
+            if st != "done":
+                if c.find_all():
+                    c.delete("all")
+                t["border_dims"] = None
+                return
+            try:
+                c.configure(bg=CARD)
+            except Exception:
+                pass
+            w = int(c.winfo_width())
+            h = int(c.winfo_height())
+            if w < 24 or h < 24:
+                return
+            dims = (w, h)
+            if (t.get("border_dims") != dims
+                    or not c.find_withtag("term_border_track")):
+                c.delete("all")
+                c.create_rectangle(2, 2, w - 2, h - 2,
+                                   outline=self._PS_BORDER_TRACK,
+                                   width=self._PS_BORDER_W,
+                                   tags=("term_border_track",))
+                for _k in range(2):
+                    c.create_line(0, 0, 0, 0,
+                                  fill=self._PS_BORDER_RUN,
+                                  width=self._PS_BORDER_W,
+                                  capstyle=tk.ROUND, joinstyle=tk.ROUND,
+                                  tags=("term_border_run",))
+                t["border_dims"] = dims
+            x0 = y0 = 2
+            x1, y1 = w - 2, h - 2
+            rw, rh = x1 - x0, y1 - y0
+            perim = 2.0 * (rw + rh)
+            if perim <= 0:
+                return
+            seg = max(36.0, min(perim * 0.22, 150.0))
+            head = (float(getattr(self, "_ps_border_phase", 0.0)) % 1.0) * perim
+            start = head - seg
+            steps = 24
+
+            def pt(s):
+                s %= perim
+                if s < rw:
+                    return x0 + s, y0
+                if s < rw + rh:
+                    return x1, y0 + (s - rw)
+                if s < 2 * rw + rh:
+                    return x1 - (s - rw - rh), y1
+                return x0, y1 - (s - 2 * rw - rh)
+
+            lines, cur, prev = [], [], None
+            for k in range(steps + 1):
+                raw = start + seg * k / steps
+                sm = raw % perim
+                if prev is not None and sm < prev - 1e-6:
+                    if len(cur) >= 4:
+                        lines.append(cur)
+                    cur = []
+                cur.extend(pt(sm))
+                prev = sm
+            if len(cur) >= 4:
+                lines.append(cur)
+            run_ids = list(c.find_withtag("term_border_run"))
+            for k, item in enumerate(run_ids):
+                if k < len(lines) and len(lines[k]) >= 4:
+                    try:
+                        c.itemconfigure(item, state="normal")
+                    except Exception:
+                        pass
+                    c.coords(item, *lines[k])
+                else:
+                    try:
+                        c.itemconfigure(item, state="hidden")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
     def _ps_light_cycle(self, idx, event=None):
         cur = self._ps_light_states[idx] if idx < len(self._ps_light_states) else ""
@@ -1607,6 +1725,10 @@ except Exception:
             c.create_oval(4, 4, 14, 14, fill=color, outline=color)
         except Exception:
             pass
+        self._ps_border_draw(idx, t)
+        if (self._ps_light_states[idx]
+                if idx < len(self._ps_light_states) else "") == "done":
+            self._ps_border_kick()
 
     def _ps_light_menu(self, idx, event):
         menu = tk.Menu(self, tearoff=0)
@@ -1636,10 +1758,6 @@ except Exception:
                 st = self._ps_light_states[i] if i < len(self._ps_light_states) else ""
                 if st == "ongoing":
                     self._ps_refresh_light(t, i)
-        except Exception:
-            pass
-        try:
-            self._ps_auto_sort_tick()
         except Exception:
             pass
         self._ps_light_schedule()
@@ -1728,8 +1846,6 @@ except Exception:
         if st == t.get("hook_state", ""):
             return
         t["hook_state"] = st
-        if st in ("working", "blocked"):
-            t["last_active_ts"] = time.time()
         mapped = {"working": "ongoing", "done": "done",
                   "blocked": "issue", "idle": ""}.get(st)
         if mapped is None:
@@ -2138,113 +2254,6 @@ except Exception:
                 best = (score, cols, rows)
         return best[1], best[2]
 
-    # ── 活跃置顶（自动排序）──
-    #   格子显示顺序按终端活跃程度排序，终端下标（路径/名称/状态/进程）保持不变：
-    #   0 = claude 进行中 / 1 = claude 等待处理 / 2 = claude 运行中（空闲/完成）
-    #   3 = 其他 AI 工具运行中 / 4 = 普通 PowerShell / 5 = 未运行
-    #   同档按最近活跃时间排序；每 500ms 检查一次，顺序变化且有 0.8s 冷却才重排。
-
-    _PS_SORT_COOLDOWN = 0.8
-
-    def _ps_is_running(self, idx):
-        t = self._ps_term(idx)
-        if not t or not t.get("started") or not t.get("hwnd"):
-            return False
-        try:
-            if not self._get_user32().IsWindow(t["hwnd"]):
-                return False
-        except Exception:
-            return False
-        proc = t.get("process")
-        if proc is not None:
-            try:
-                if proc.poll() is not None:
-                    return False
-            except Exception:
-                pass
-        return True
-
-    def _ps_touch_active(self, idx):
-        t = self._ps_term(idx)
-        if t is not None:
-            t["last_active_ts"] = time.time()
-
-    def _ps_activity_rank(self, idx):
-        if not self._ps_is_running(idx):
-            return 5
-        t = self._ps_term(idx)
-        agent = (t or {}).get("agent") or ""
-        hook = (t or {}).get("hook_state") or ""
-        light = (self._ps_light_states[idx]
-                 if idx < len(self._ps_light_states) else "")
-        if agent == "claude":
-            if hook == "working" or light == "ongoing":
-                return 0
-            if hook == "blocked" or light == "issue":
-                return 1
-            return 2
-        if agent in ("codebuddy", "codex", "opencode"):
-            return 3
-        return 4
-
-    def _ps_sort_key(self, idx):
-        t = self._ps_term(idx) or {}
-        ts = float(t.get("last_active_ts", 0.0) or 0.0)
-        return (self._ps_activity_rank(idx), -ts, idx)
-
-    def _ps_display_order_for(self, n):
-        """返回格子显示顺序的终端下标列表（活跃置顶开启时按活跃度排序）。"""
-        order = list(range(max(1, min(12, int(n)))))
-        if getattr(self, "_ps_auto_sort", True):
-            order.sort(key=self._ps_sort_key)
-        return order
-
-    def _ps_refresh_sort_btn(self):
-        b = getattr(self, "_ps_sort_btn", None)
-        if not b:
-            return
-        on = bool(getattr(self, "_ps_auto_sort", True))
-        try:
-            b.config(bg=ACCENT if on else ENTRY)
-        except Exception:
-            pass
-
-    def _ps_toggle_auto_sort(self):
-        self._ps_auto_sort = not bool(getattr(self, "_ps_auto_sort", True))
-        self._ps_refresh_sort_btn()
-        self._ps_apply_layout()
-        self.after(50, self._ps_resize_visible)
-        try:
-            self._save_config()
-        except Exception:
-            pass
-        try:
-            if self._ps_auto_sort:
-                self._ps_status_var.set(
-                    "⇅ 活跃置顶：已开启（活跃的终端排在最前，未运行 claude / 不活跃的排后）")
-            else:
-                self._ps_status_var.set("⇅ 活跃置顶：已关闭（按终端编号顺序显示）")
-        except Exception:
-            pass
-
-    def _ps_auto_sort_tick(self):
-        if not getattr(self, "_ps_tab_active", False):
-            return
-        if not getattr(self, "_ps_auto_sort", True):
-            return
-        if not getattr(self, "_ps_terminals", None):
-            return
-        n = self._ps_count
-        order = self._ps_display_order_for(n)
-        if order == getattr(self, "_ps_last_order", None):
-            return
-        now = time.time()
-        if now - float(getattr(self, "_ps_sort_last_apply", 0.0) or 0.0) < self._PS_SORT_COOLDOWN:
-            return
-        self._ps_sort_last_apply = now
-        self._ps_apply_layout()
-        self.after(50, self._ps_resize_visible)
-
     def _ps_apply_layout(self):
         """按数量 + 容器尺寸把前 _ps_count 个终端平铺进网格，其余 grid_remove 隐藏
         （保留已运行进程）；最后一行不满时用 columnspan 拉伸填满（可整除时）。"""
@@ -2260,14 +2269,11 @@ except Exception:
         for r in range(rows):
             self._ps_hosts_container.rowconfigure(r, weight=1, uniform="psrow")
         last_count = n % cols or cols   # 最后一行终端个数（整除则=cols）
-        order = self._ps_display_order_for(n)
-        self._ps_last_order = list(order)
         for i, t in enumerate(self._ps_terminals):
             if i >= n:
                 t["cell"].grid_remove()
-        for pos, i in enumerate(order):
-            t = self._ps_terminals[i]
-            r, c = divmod(pos, cols)
+                continue
+            r, c = divmod(i, cols)
             if r == rows - 1 and last_count < cols and cols % last_count == 0:
                 span = cols // last_count
                 t["cell"].grid(row=r, column=c * span, columnspan=span,
@@ -2343,10 +2349,8 @@ except Exception:
         if idx < 0 or idx >= self._ps_count:
             return
         self._ps_active = idx
-        t = self._ps_term(idx)
-        if t is not None:
-            t["last_active_ts"] = time.time()
         self._ps_refresh_term_buttons()
+        t = self._ps_term()
         if not t:
             return
         self._ps_status_var.set(t["status"])
@@ -2410,8 +2414,6 @@ except Exception:
         if agent not in ("", "claude", "codebuddy", "codex", "opencode"):
             agent = ""
         t["agent"] = agent
-        if agent:
-            t["last_active_ts"] = time.time()
         if agent == "claude":
             # PowerShell 单引号字符串转义：' → ''；Set-Location -LiteralPath 支持任意路径
             esc = cwd.replace("'", "''")
@@ -3265,7 +3267,6 @@ except Exception:
             return
         if not text:
             return
-        t["last_active_ts"] = time.time()
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         k32 = self._ps_console_api()
         hin = hout = None
@@ -4033,6 +4034,13 @@ except Exception:
             except Exception:
                 pass
             self._ps_light_job = None
+        brjob = getattr(self, "_ps_border_job", None)
+        if brjob:
+            try:
+                self.after_cancel(brjob)
+            except Exception:
+                pass
+            self._ps_border_job = None
         bjob = getattr(self, "_ps_buffer_guard_job", None)
         if bjob:
             try:

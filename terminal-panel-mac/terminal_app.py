@@ -1656,11 +1656,10 @@ class TerminalApp(tk.Tk):
         self._term_light_states = [""] * 12
         self._term_light_phase = False
         self._term_light_job = None
+        self._term_border_phase = 0.0
+        self._term_border_last = time.time()
+        self._term_border_job = None
         self._term_quick_phrases = []
-        # 活跃置顶：活跃 claude 终端排前，未运行 claude / 不活跃的排后
-        self._term_auto_sort = True
-        self._term_last_order = None
-        self._term_sort_last_apply = 0.0
         self._term_click_poll_job = None
         self._term_x11_pressed = None
         self._term_marker_job = None
@@ -1742,8 +1741,6 @@ class TerminalApp(tk.Tk):
         if isinstance(qp, list):
             self._term_quick_phrases = [
                 v.strip() for v in qp if isinstance(v, str) and v.strip()]
-        if isinstance(data.get("terminal_auto_sort"), bool):
-            self._term_auto_sort = data["terminal_auto_sort"]
 
     def _save_config(self):
         try:
@@ -1766,7 +1763,6 @@ class TerminalApp(tk.Tk):
                 "terminal_names": getattr(self, "_term_names", [""] * 12),
                 "terminal_lights": getattr(self, "_term_light_states", [""] * 12),
                 "terminal_quick_phrases": getattr(self, "_term_quick_phrases", []),
-                "terminal_auto_sort": bool(getattr(self, "_term_auto_sort", True)),
             })
             tmp = self._config_file + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -1860,12 +1856,6 @@ except Exception:
             font=("PingFang SC", 8, "bold"), padx=10, pady=2,
             cursor="hand2")
         self._dir_sync_btn.pack(side=tk.LEFT, padx=(12, 0))
-        self._term_sort_btn = RoundedButton(
-            bar, text="⇅ 活跃置顶",
-            bg=ACCENT if getattr(self, "_term_auto_sort", True) else ENTRY,
-            fg="white", relief=tk.FLAT, font=("PingFang SC", 8),
-            padx=8, pady=2, cursor="hand2", command=self._term_toggle_auto_sort)
-        self._term_sort_btn.pack(side=tk.LEFT, padx=(8, 0))
         tk.Label(bar, text="每终端内嵌真实终端 · 双击 📁 路径 → 运行 claude · 左轨=Claude回复 / 右轨=我的提问（悬停预览·点击跳转）· 右键清除/重命名",
                  bg=PANEL, fg=DIM,
                  font=("PingFang SC", 8)).pack(side=tk.LEFT, padx=(10, 0))
@@ -1900,6 +1890,7 @@ except Exception:
             pass
         self._term_watchdog_schedule()
         self._term_light_schedule()
+        self._term_border_schedule(self._TERM_BORDER_IDLE_MS)
         self._term_marker_schedule()
         self._term_click_poll_schedule()
         self._dir_sync_start()
@@ -2527,6 +2518,154 @@ except Exception:
     _TERM_LIGHT_RED = "#e74c3c"
     _TERM_LIGHT_OFF = "#4a5066"
     _TERM_LIGHT_ORDER = ["", "ongoing", "done", "issue"]
+    # 完成后外圈跑马灯绿色边框（track=底轨暗绿，run=绕圈亮绿）
+    _TERM_BORDER_TRACK = "#1c7a47"
+    _TERM_BORDER_RUN = "#8dffbf"
+    _TERM_BORDER_W = 4
+    _TERM_BORDER_MS = 16
+    _TERM_BORDER_IDLE_MS = 100
+    _TERM_BORDER_LAP_S = 3.2
+
+    def _term_border_schedule(self, delay=None):
+        try:
+            if getattr(self, "_term_border_job", None):
+                try:
+                    self.after_cancel(self._term_border_job)
+                except Exception:
+                    pass
+            self._term_border_job = self.after(
+                self._TERM_BORDER_MS if delay is None else delay,
+                self._term_border_tick)
+        except Exception:
+            self._term_border_job = None
+
+    def _term_border_kick(self):
+        """状态切到 done 时立即唤醒动画循环，避免等待空闲轮询间隔。"""
+        try:
+            if getattr(self, "_term_border_job", None):
+                try:
+                    self.after_cancel(self._term_border_job)
+                except Exception:
+                    pass
+            self._term_border_job = self.after(0, self._term_border_tick)
+        except Exception:
+            pass
+
+    def _term_border_tick(self):
+        self._term_border_job = None
+        active = False
+        try:
+            cards = getattr(self, "_term_cards", None) or []
+            n = min(int(getattr(self, "_term_count", 1)), len(cards))
+            states = getattr(self, "_term_light_states", []) or []
+            done = [i for i in range(n)
+                    if i < len(states) and states[i] == "done"]
+            active = bool(done)
+            if active:
+                now = time.time()
+                last = float(getattr(self, "_term_border_last", now) or now)
+                dt = max(0.0, min(0.1, now - last))
+                self._term_border_last = now
+                self._term_border_phase = (
+                    float(getattr(self, "_term_border_phase", 0.0))
+                    + dt / self._TERM_BORDER_LAP_S) % 1.0
+                for i in done:
+                    self._term_border_draw(i)
+            else:
+                self._term_border_last = time.time()
+        except Exception:
+            pass
+        self._term_border_schedule(self._TERM_BORDER_MS if active
+                                 else self._TERM_BORDER_IDLE_MS)
+
+    def _term_border_draw(self, idx):
+        """done（完成）状态：终端外圈绿色底轨 + 顺时针绕圈跑的亮绿线段。"""
+        cards = getattr(self, "_term_cards", None) or []
+        if idx < 0 or idx >= len(cards):
+            return
+        t = cards[idx]
+        c = t.get("border")
+        if c is None:
+            return
+        try:
+            st = (self._term_light_states[idx]
+                  if idx < len(self._term_light_states) else "")
+            if st != "done":
+                if c.find_all():
+                    c.delete("all")
+                t["border_dims"] = None
+                return
+            try:
+                c.configure(bg=CARD)
+            except Exception:
+                pass
+            w = int(c.winfo_width())
+            h = int(c.winfo_height())
+            if w < 24 or h < 24:
+                return
+            dims = (w, h)
+            if (t.get("border_dims") != dims
+                    or not c.find_withtag("term_border_track")):
+                c.delete("all")
+                c.create_rectangle(2, 2, w - 2, h - 2,
+                                   outline=self._TERM_BORDER_TRACK,
+                                   width=self._TERM_BORDER_W,
+                                   tags=("term_border_track",))
+                for _k in range(2):
+                    c.create_line(0, 0, 0, 0,
+                                  fill=self._TERM_BORDER_RUN,
+                                  width=self._TERM_BORDER_W,
+                                  capstyle=tk.ROUND, joinstyle=tk.ROUND,
+                                  tags=("term_border_run",))
+                t["border_dims"] = dims
+            x0 = y0 = 2
+            x1, y1 = w - 2, h - 2
+            rw, rh = x1 - x0, y1 - y0
+            perim = 2.0 * (rw + rh)
+            if perim <= 0:
+                return
+            seg = max(36.0, min(perim * 0.22, 150.0))
+            head = (float(getattr(self, "_term_border_phase", 0.0)) % 1.0) * perim
+            start = head - seg
+            steps = 24
+
+            def pt(s):
+                s %= perim
+                if s < rw:
+                    return x0 + s, y0
+                if s < rw + rh:
+                    return x1, y0 + (s - rw)
+                if s < 2 * rw + rh:
+                    return x1 - (s - rw - rh), y1
+                return x0, y1 - (s - 2 * rw - rh)
+
+            lines, cur, prev = [], [], None
+            for k in range(steps + 1):
+                raw = start + seg * k / steps
+                sm = raw % perim
+                if prev is not None and sm < prev - 1e-6:
+                    if len(cur) >= 4:
+                        lines.append(cur)
+                    cur = []
+                cur.extend(pt(sm))
+                prev = sm
+            if len(cur) >= 4:
+                lines.append(cur)
+            run_ids = list(c.find_withtag("term_border_run"))
+            for k, item in enumerate(run_ids):
+                if k < len(lines) and len(lines[k]) >= 4:
+                    try:
+                        c.itemconfigure(item, state="normal")
+                    except Exception:
+                        pass
+                    c.coords(item, *lines[k])
+                else:
+                    try:
+                        c.itemconfigure(item, state="hidden")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
     def _term_light_cycle(self, idx, event=None):
         cur = self._term_light_states[idx] if idx < len(self._term_light_states) else ""
@@ -2571,6 +2710,10 @@ except Exception:
             c.create_oval(4, 4, 14, 14, fill=color, outline=color)
         except Exception:
             pass
+        self._term_border_draw(idx)
+        if (self._term_light_states[idx]
+                if idx < len(self._term_light_states) else "") == "done":
+            self._term_border_kick()
 
     def _term_light_menu(self, idx, event):
         menu = tk.Menu(self, tearoff=0)
@@ -2600,10 +2743,6 @@ except Exception:
                 st = self._term_light_states[i] if i < len(self._term_light_states) else ""
                 if st == "ongoing":
                     self._term_refresh_light(i)
-        except Exception:
-            pass
-        try:
-            self._term_auto_sort_tick()
         except Exception:
             pass
         self._term_light_schedule()
@@ -2692,8 +2831,6 @@ except Exception:
         if st == t.get("hook_state", ""):
             return
         t["hook_state"] = st
-        if st in ("working", "blocked"):
-            t["last_active_ts"] = time.time()
         mapped = {"working": "ongoing", "done": "done",
                   "blocked": "issue", "idle": ""}.get(st)
         if mapped is None:
@@ -2754,6 +2891,10 @@ except Exception:
                         highlightbackground=ENTRY, highlightthickness=1)
         card.columnconfigure(0, weight=1)
         card.rowconfigure(1, weight=1)
+        # 完成后沿卡片外圈跑的绿色边框动画画布（最先创建 → 位于其他子控件下层，不挡点击）
+        border = tk.Canvas(card, bg=CARD, highlightthickness=0, bd=0, takefocus=0)
+        border.place(x=1, y=1, relwidth=1, width=-2, relheight=1, height=-2)
+        border.bind("<Configure>", lambda e, i=idx: self._term_border_draw(i))
 
         hdr = tk.Frame(card, bg=CARD)
         hdr.grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 2))
@@ -2800,7 +2941,7 @@ except Exception:
 
         # 左右标记轨道（左=Claude 回复 / 右=我的提问）+ 内嵌 xterm 宿主 Frame
         body = tk.Frame(card, bg=CARD)
-        body.grid(row=1, column=0, sticky="nsew", padx=2, pady=(0, 6))
+        body.grid(row=1, column=0, sticky="nsew", padx=4, pady=(0, 6))
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=0)
         body.columnconfigure(1, weight=1)
@@ -2826,7 +2967,8 @@ except Exception:
             _rail.bind("<Button-3>",
                        lambda e, i=idx: self._term_context_menu(i, e))
         return {"card": card, "name_label": name_lbl, "path_label": path_lbl,
-                "light": light, "left_rail": left_rail, "right_rail": right_rail,
+                "light": light, "border": border,
+                "left_rail": left_rail, "right_rail": right_rail,
                 "host": host, "host_hwnd": None, "xid": None, "proc": None,
                 "started": False, "mode": "", "cur_path": "", "tmux_sock": "",
                 "transcript_key": None, "transcript": "", "turns": [],
@@ -3417,102 +3559,6 @@ except Exception:
         else:
             self._term_refresh_path_labels()
 
-    # ── 活跃置顶（自动排序）──
-    #   格子显示顺序按终端活跃程度排序，终端下标（路径/名称/状态/进程）保持不变：
-    #   0 = claude 进行中 / 1 = claude 等待处理 / 2 = claude 运行中（空闲/完成）
-    #   3 = 其他 AI 工具运行中 / 4 = 普通终端 / 5 = 未运行
-    #   同档按最近活跃时间排序；每 500ms 检查一次，顺序变化且有 0.8s 冷却才重排。
-
-    _TERM_SORT_COOLDOWN = 0.8
-
-    def _term_is_running(self, idx):
-        t = self._term_cards[idx] if idx < len(self._term_cards) else None
-        if not t or not t.get("started"):
-            return False
-        emu = t.get("emu")
-        if emu is None:
-            return False
-        return bool(getattr(emu, "_alive", False))
-
-    def _term_touch_active(self, idx):
-        t = self._term_cards[idx] if idx < len(self._term_cards) else None
-        if t is not None:
-            t["last_active_ts"] = time.time()
-
-    def _term_activity_rank(self, idx):
-        if not self._term_is_running(idx):
-            return 5
-        t = self._term_cards[idx]
-        mode = t.get("mode") or ""
-        hook = t.get("hook_state") or ""
-        light = (self._term_light_states[idx]
-                 if idx < len(self._term_light_states) else "")
-        if mode == "claude":
-            if hook == "working" or light == "ongoing":
-                return 0
-            if hook == "blocked" or light == "issue":
-                return 1
-            return 2
-        if mode in ("codebuddy", "codex", "opencode"):
-            return 3
-        return 4
-
-    def _term_sort_key(self, idx):
-        t = self._term_cards[idx] if idx < len(self._term_cards) else {}
-        ts = float((t or {}).get("last_active_ts", 0.0) or 0.0)
-        return (self._term_activity_rank(idx), -ts, idx)
-
-    def _term_display_order_for(self, n):
-        """返回格子显示顺序的终端下标列表（活跃置顶开启时按活跃度排序）。"""
-        order = list(range(max(1, min(self._TERM_MAX, int(n)))))
-        if getattr(self, "_term_auto_sort", True):
-            order.sort(key=self._term_sort_key)
-        return order
-
-    def _term_refresh_sort_btn(self):
-        b = getattr(self, "_term_sort_btn", None)
-        if not b:
-            return
-        on = bool(getattr(self, "_term_auto_sort", True))
-        try:
-            b.config(bg=ACCENT if on else ENTRY)
-        except Exception:
-            pass
-
-    def _term_toggle_auto_sort(self):
-        self._term_auto_sort = not bool(getattr(self, "_term_auto_sort", True))
-        self._term_refresh_sort_btn()
-        self._terminal_refresh_ui()
-        try:
-            self._save_config()
-        except Exception:
-            pass
-        if self._term_auto_sort:
-            self._term_set_status(
-                "⇅ 活跃置顶：已开启（活跃的终端排在最前，未运行 claude / 不活跃的排后）")
-        else:
-            self._term_set_status("⇅ 活跃置顶：已关闭（按终端编号顺序显示）")
-
-    def _term_auto_sort_tick(self):
-        try:
-            if str(self._notebook.select()) != str(self._tab_terminal):
-                return
-        except Exception:
-            return
-        if not getattr(self, "_term_auto_sort", True):
-            return
-        if not getattr(self, "_term_container", None) or not self._term_cards:
-            return
-        n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
-        order = self._term_display_order_for(n)
-        if order == getattr(self, "_term_last_order", None):
-            return
-        now = time.time()
-        if now - float(getattr(self, "_term_sort_last_apply", 0.0) or 0.0) < self._TERM_SORT_COOLDOWN:
-            return
-        self._term_sort_last_apply = now
-        self._terminal_refresh_ui()
-
     def _terminal_refresh_ui(self):
         """按终端数量 + 容器尺寸排卡片网格（优先多列：见 _term_layout_for）。"""
         if not getattr(self, "_term_container", None) or not self._term_cards:
@@ -3529,14 +3575,11 @@ except Exception:
         for r in range(rows):
             self._term_container.rowconfigure(r, weight=1, uniform="termrow")
         last_count = n % cols or cols  # 最后一行终端个数（整除则=cols）
-        order = self._term_display_order_for(n)
-        self._term_last_order = list(order)
         for i, card in enumerate(self._term_cards):
             if i >= n:
                 card["card"].grid_remove()
-        for pos, i in enumerate(order):
-            card = self._term_cards[i]
-            r, c = divmod(pos, cols)
+                continue
+            r, c = divmod(i, cols)
             if r == rows - 1 and last_count < cols and cols % last_count == 0:
                 span = cols // last_count
                 c = c * span
@@ -3728,7 +3771,6 @@ except Exception:
             emu.focus_term()
         except Exception:
             pass
-        t["last_active_ts"] = time.time()
         self._term_set_status(
             f"💬 已发送常用语：{self._term_quick_label(text, 40)}")
 
@@ -4051,13 +4093,6 @@ except Exception:
                 on_menu=lambda e, i=idx: self._term_context_menu(
                     i, x_root=e.x_root, y_root=e.y_root))
             emu.pack(fill=tk.BOTH, expand=True)
-            try:
-                emu.text.bind("<Button-1>",
-                              lambda e, i=idx: self._term_touch_active(i), add="+")
-                emu.text.bind("<KeyPress>",
-                              lambda e, i=idx: self._term_touch_active(i), add="+")
-            except Exception:
-                pass
         except Exception as e:
             messagebox.showerror("启动内嵌终端失败", str(e), parent=self)
             self._term_set_status(f"⚠ 启动内嵌终端失败：{e}")
@@ -4067,8 +4102,6 @@ except Exception:
         t["host_hwnd"] = None
         t["xid"] = None
         t["started"] = True
-        if agent:
-            t["last_active_ts"] = time.time()
         t["mode"] = agent or "shell"
         t["cur_path"] = path
         t["tmux_sock"] = ""
@@ -4139,8 +4172,8 @@ except Exception:
 
     def _term_cleanup_all(self):
         """退出程序时关闭全部内嵌终端进程并停止定时器。"""
-        for attr in ("_term_watchdog_job", "_term_light_job", "_term_marker_job",
-                     "_term_click_poll_job", "_dir_sync_job"):
+        for attr in ("_term_watchdog_job", "_term_light_job", "_term_border_job",
+                     "_term_marker_job", "_term_click_poll_job", "_dir_sync_job"):
             job = getattr(self, attr, None)
             if job:
                 try:

@@ -54,6 +54,76 @@ TEXT    = "#e9eaf5"
 DIM     = "#8d92ab"
 CANVAS  = "#0a0b12"
 
+# ── AI CLI 路径补全（资源管理器启动时进程 PATH 可能缺 npm 全局目录或已过期）──
+_CLI_DIRS_CACHE = None
+
+
+def _extra_cli_dirs():
+    """收集用户/系统 PATH（含注册表最新值）及常见 CLI 安装目录（只探测一次并缓存）。"""
+    global _CLI_DIRS_CACHE
+    if _CLI_DIRS_CACHE is not None:
+        return list(_CLI_DIRS_CACHE)
+    home = os.path.expanduser("~")
+    appdata = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    dirs = [
+        os.path.join(appdata, "npm"),
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, "bin"),
+        os.path.join(local, "Programs", "claude"),
+        os.path.join(home, ".bun", "bin"),
+        os.path.join(home, "scoop", "shims"),
+        os.path.join(home, ".volta", "bin"),
+        os.path.join(local, "pnpm"),
+    ]
+    # 从注册表重新读取用户/系统 PATH（Explorer 常驻进程可能带着旧 PATH 启动本程序）
+    try:
+        import winreg
+        for root, key in (
+                (winreg.HKEY_CURRENT_USER, "Environment"),
+                (winreg.HKEY_LOCAL_MACHINE,
+                 r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+            try:
+                with winreg.OpenKey(root, key) as k:
+                    val, _ = winreg.QueryValueEx(k, "Path")
+            except OSError:
+                continue
+            dirs.extend(p for p in str(val).split(os.pathsep) if p)
+    except Exception:
+        pass
+    # nvm-windows / fnm 的 node 版本目录（claude 常是 npm 全局包）
+    try:
+        import glob as _glob
+        nvm_link = os.environ.get("NVM_SYMLINK", os.path.join(local, "nvm"))
+        for pat in (
+                nvm_link,
+                os.path.join(local, "fnm_multishells", "*"),
+                os.path.join(appdata, "fnm", "node-versions", "*", "installation")):
+            dirs.extend(_glob.glob(pat))
+    except Exception:
+        pass
+    uniq = []
+    for d in dirs:
+        d = str(d).strip().strip('"')
+        if d and d not in uniq:
+            uniq.append(d)
+    _CLI_DIRS_CACHE = uniq
+    return list(uniq)
+
+
+def _env_with_cli_path(env):
+    """把常见 CLI 安装目录补进子进程 PATH 头部（内嵌 PowerShell 继承该环境）。"""
+    cur = env.get("PATH") or env.get("Path") or ""
+    parts = [p for p in cur.split(os.pathsep) if p]
+    low = {p.lower() for p in parts}
+    prepend = [d for d in _extra_cli_dirs() if d.lower() not in low]
+    if prepend:
+        val = os.pathsep.join(prepend + parts)
+        env["PATH"] = val
+        env["Path"] = val
+    return env
+
+
 def _app_dir():
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
@@ -1837,8 +1907,14 @@ except Exception:
 
         # Windows Terminal 可能由已运行的进程托管新窗口，环境变量不一定透传：
         # 把 BJZY_TERM_STATE 直接写进 PowerShell 命令里，确保 hooks 能找到状态文件。
-        parts = ["$env:BJZY_TERM_STATE = '" + _sq(sf) + "'",
-                 "Set-Location -LiteralPath '" + _sq(path) + "'"]
+        parts = ["$env:BJZY_TERM_STATE = '" + _sq(sf) + "'"]
+        # 运行 claude 的终端固定纯黑底浅色字（OSC 11/10 设置终端默认背景/前景）
+        parts.append("try { [Console]::Write([char]27 + ']11;#000000' + [char]7"
+                     " + [char]27 + ']10;#e9eaf5' + [char]7) } catch {}")
+        cli_dirs = _extra_cli_dirs()
+        if cli_dirs:
+            parts.append("$env:Path = '" + _sq(";".join(cli_dirs)) + ";' + $env:Path")
+        parts.append("Set-Location -LiteralPath '" + _sq(path) + "'")
         if hset:
             claude_inv = ("& claude --settings '" + _sq(hset)
                           + "' --permission-mode auto")
@@ -1852,7 +1928,7 @@ except Exception:
         enc = base64.b64encode(ps_cmd.encode("utf-16-le")).decode("ascii")
         cmd = [wt, "-d", path, shell, "-NoLogo", "-NoExit",
                "-EncodedCommand", enc]
-        env = dict(os.environ)
+        env = _env_with_cli_path(dict(os.environ))
         env["BJZY_TERM_STATE"] = sf
         try:
             subprocess.Popen(cmd, cwd=path, env=env)
@@ -2195,12 +2271,13 @@ except Exception:
             pass
         t["state_file"] = sf
         t["hook_state"] = ""
-        env = dict(os.environ)
+        env = _env_with_cli_path(dict(os.environ))
         env["BJZY_TERM_STATE"] = sf
         agent = ("claude" if run_claude else
                  "codebuddy" if run_codebuddy else (run_agent or ""))
         if agent not in ("", "claude", "codebuddy", "codex", "opencode"):
             agent = ""
+        t["agent"] = agent
         if agent == "claude":
             # PowerShell 单引号字符串转义：' → ''；Set-Location -LiteralPath 支持任意路径
             esc = cwd.replace("'", "''")
@@ -2801,8 +2878,12 @@ except Exception:
         t = self._ps_term(idx)
         if not t or not t["hwnd"]:
             return
-        bg = self._ps_resolve_bg()
-        fg = self._ps_fg_for_bg(bg)
+        if t.get("agent") == "claude":
+            # 运行 claude 的终端固定纯黑底浅色字（亮色主题下 Claude Code TUI 可读性差）
+            bg, fg = "#000000", "#f0f0f0"
+        else:
+            bg = self._ps_resolve_bg()
+            fg = self._ps_fg_for_bg(bg)
         k32 = self._ps_console_api()
         hin = hout = None
         try:

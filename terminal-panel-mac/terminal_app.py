@@ -59,6 +59,79 @@ DIM     = "#8d92ab"
 CANVAS  = "#0a0b12"
 BUTTON_CORNER_RADIUS = 8
 
+# ── AI CLI 路径补全（Finder 启动时进程 PATH 往往缺 ~/.local/bin、~/.npm-global/bin 等）──
+_CLI_DIRS_CACHE = None
+
+
+def _extra_cli_dirs():
+    """收集用户 shell 的 PATH 及常见 CLI 安装目录（只探测一次并缓存）。"""
+    global _CLI_DIRS_CACHE
+    if _CLI_DIRS_CACHE is not None:
+        return list(_CLI_DIRS_CACHE)
+    dirs = []
+    # 询问登录+交互 shell 的 PATH（能读到 .zprofile/.zshrc 里追加的 PATH）
+    shells = []
+    for s in ("/bin/zsh", os.environ.get("SHELL", ""), "/bin/bash"):
+        if s and s not in shells and os.path.isfile(s):
+            shells.append(s)
+    for sh in shells:
+        for flag in ("-ilc", "-lc"):
+            try:
+                out = subprocess.run(
+                    [sh, flag, 'printf "%s" "$PATH"'],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=4, text=True).stdout or ""
+            except Exception:
+                continue
+            lines = [l for l in out.splitlines() if l.strip()]
+            if lines and "\x1b" not in lines[-1]:
+                dirs.extend(p for p in lines[-1].split(os.pathsep) if p)
+                break
+        if dirs:
+            break
+    home = os.path.expanduser("~")
+    for d in (
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".npm-global", "bin"),
+        os.path.join(home, ".npm", "bin"),
+        os.path.join(home, "bin"),
+        os.path.join(home, ".bun", "bin"),
+        os.path.join(home, ".yarn", "bin"),
+        os.path.join(home, ".volta", "bin"),
+        os.path.join(home, ".local", "share", "pnpm"),
+        "/usr/local/bin", "/opt/homebrew/bin",
+    ):
+        dirs.append(d)
+    # nvm / fnm / nodenv 的 node 版本目录（claude 常是 npm 全局包）
+    import glob as _glob
+    for pat in (
+        os.path.join(home, ".nvm", "versions", "node", "*", "bin"),
+        os.path.join(home, ".fnm", "node-versions", "*", "installation", "bin"),
+        os.path.join(home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin"),
+        os.path.join(home, ".nodenv", "versions", "*", "bin"),
+    ):
+        try:
+            dirs.extend(sorted(_glob.glob(pat), reverse=True))
+        except Exception:
+            pass
+    uniq = []
+    for d in dirs:
+        if d and d not in uniq:
+            uniq.append(d)
+    _CLI_DIRS_CACHE = uniq
+    return list(uniq)
+
+
+def _env_with_cli_path(env):
+    """把用户 shell / 常见安装目录补进子进程 PATH 头部，让内嵌终端能找到 claude 等命令。"""
+    cur = env.get("PATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    prepend = [d for d in _extra_cli_dirs() if d not in parts]
+    if prepend:
+        env["PATH"] = os.pathsep.join(prepend + parts)
+    return env
+
+
 def _hex_to_rgb(h):
     h = h.lstrip("#")
     if len(h) == 3:
@@ -2415,7 +2488,10 @@ except Exception:
             for _t in getattr(self, "_term_cards", []) or []:
                 _emu = _t.get("emu")
                 if _emu is not None and hasattr(_emu, "apply_colors"):
-                    _emu.apply_colors(new["TEXT"], new["CANVAS"])
+                    if _t.get("mode") == "claude":
+                        _emu.apply_colors("#e9eaf5", "#000000")
+                    else:
+                        _emu.apply_colors(new["TEXT"], new["CANVAS"])
         except Exception:
             pass
         self._active_app_palette = dict(new)
@@ -3825,7 +3901,10 @@ except Exception:
             palette = {}
         bg = palette.get("CANVAS", "#0a0b12")
         fg = palette.get("TEXT", "#e9eaf5")
-        env = dict(os.environ)
+        if agent == "claude":
+            # 运行 claude 的终端固定纯黑底浅色字（亮色主题下 Claude Code TUI 可读性差）
+            bg, fg = "#000000", "#e9eaf5"
+        env = _env_with_cli_path(dict(os.environ))
         env.setdefault("LANG", "en_US.UTF-8")
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"

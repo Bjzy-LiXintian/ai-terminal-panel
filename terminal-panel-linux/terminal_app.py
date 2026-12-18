@@ -52,6 +52,79 @@ DIM     = "#8d92ab"
 CANVAS  = "#0a0b12"
 BUTTON_CORNER_RADIUS = 8
 
+# ── AI CLI 路径补全（GUI 启动时进程 PATH 往往缺 ~/.npm-global/bin、~/.local/bin 等）──
+_CLI_DIRS_CACHE = None
+
+
+def _extra_cli_dirs():
+    """收集用户 shell 的 PATH 及常见 CLI 安装目录（只探测一次并缓存）。"""
+    global _CLI_DIRS_CACHE
+    if _CLI_DIRS_CACHE is not None:
+        return list(_CLI_DIRS_CACHE)
+    dirs = []
+    # 询问登录+交互 shell 的 PATH（能读到 .bashrc/.zshrc 里追加的 PATH）
+    shells = []
+    for s in (os.environ.get("SHELL", ""), "/bin/bash", "/bin/zsh"):
+        if s and s not in shells and os.path.isfile(s):
+            shells.append(s)
+    for sh in shells:
+        for flag in ("-ilc", "-lc"):
+            try:
+                out = subprocess.run(
+                    [sh, flag, 'printf "%s" "$PATH"'],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=4, text=True).stdout or ""
+            except Exception:
+                continue
+            lines = [l for l in out.splitlines() if l.strip()]
+            if lines and "\x1b" not in lines[-1]:
+                dirs.extend(p for p in lines[-1].split(os.pathsep) if p)
+                break
+        if dirs:
+            break
+    home = os.path.expanduser("~")
+    for d in (
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".npm-global", "bin"),
+        os.path.join(home, ".npm", "bin"),
+        os.path.join(home, "bin"),
+        os.path.join(home, ".bun", "bin"),
+        os.path.join(home, ".yarn", "bin"),
+        os.path.join(home, ".volta", "bin"),
+        os.path.join(home, ".local", "share", "pnpm"),
+        "/usr/local/bin", "/opt/homebrew/bin",
+    ):
+        dirs.append(d)
+    # nvm / fnm / nodenv 的 node 版本目录（claude 常是 npm 全局包）
+    import glob as _glob
+    for pat in (
+        os.path.join(home, ".nvm", "versions", "node", "*", "bin"),
+        os.path.join(home, ".fnm", "node-versions", "*", "installation", "bin"),
+        os.path.join(home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin"),
+        os.path.join(home, ".nodenv", "versions", "*", "bin"),
+    ):
+        try:
+            dirs.extend(sorted(_glob.glob(pat), reverse=True))
+        except Exception:
+            pass
+    uniq = []
+    for d in dirs:
+        if d and d not in uniq:
+            uniq.append(d)
+    _CLI_DIRS_CACHE = uniq
+    return list(uniq)
+
+
+def _env_with_cli_path(env):
+    """把用户 shell / 常见安装目录补进子进程 PATH 头部，让内嵌终端能找到 claude 等命令。"""
+    cur = env.get("PATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    prepend = [d for d in _extra_cli_dirs() if d not in parts]
+    if prepend:
+        env["PATH"] = os.pathsep.join(prepend + parts)
+    return env
+
+
 def _hex_to_rgb(h):
     h = h.lstrip("#")
     if len(h) == 3:
@@ -3306,6 +3379,9 @@ except Exception:
             palette = {}
         bg = palette.get("CANVAS", "#0a0b12")
         fg = palette.get("TEXT", "#e9eaf5")
+        if agent == "claude":
+            # 运行 claude 的终端固定纯黑底浅色字（亮色主题下 Claude Code TUI 可读性差）
+            bg, fg = "#000000", "#e9eaf5"
         # 优先用 tmux 包一层：方便程序截图/滚动终端内容，实现左右标记点击跳转
         tmux = shutil.which("tmux")
         sock = ""
@@ -3326,7 +3402,7 @@ except Exception:
                     "-fa", "Monospace", "-fs", "10",
                     "-bg", bg, "-fg", fg, "-sl", "3000", "-bw", "0",
                     "-e", "bash", "-lc", inner]
-        env = dict(os.environ)
+        env = _env_with_cli_path(dict(os.environ))
         env.setdefault("LANG", "C.UTF-8")
         env["TERM"] = "xterm-256color"
         # 每终端独立状态文件：claude hooks 通过 BJZY_TERM_STATE 定位并写状态
@@ -3534,7 +3610,7 @@ except Exception:
 
     # ── 回退：没有 xterm 时用系统外部终端 ──
 
-    def _term_terminal_argv(self, title, inner):
+    def _term_terminal_argv(self, title, inner, bg=None, fg=None):
         """按可用终端模拟器构造 argv（优先 Ubuntu 原生 gnome-terminal）。"""
         import shutil
         exe = shutil.which("gnome-terminal")
@@ -3548,7 +3624,12 @@ except Exception:
             return [exe, "--title", title, "-x", "bash", "-lc", inner]
         exe = shutil.which("xterm")
         if exe:
-            return [exe, "-T", title, "-e", "bash", "-lc", inner]
+            argv = [exe, "-T", title]
+            if bg:
+                argv += ["-bg", bg]
+            if fg:
+                argv += ["-fg", fg]
+            return argv + ["-e", "bash", "-lc", inner]
         exe = shutil.which("x-terminal-emulator")
         if exe:
             return [exe, "-e", "bash", "-lc", inner]
@@ -3564,7 +3645,9 @@ except Exception:
         if agent not in ("", "claude", "codebuddy", "codex", "opencode"):
             agent = ""
         if agent == "claude":
-            inner = (f"cd {q} || exec bash; "
+            # OSC 11/10 把外部终端的默认背景设纯黑、前景设浅色（不支持时终端会忽略）
+            inner = ("printf '\\033]11;#000000\\007\\033]10;#e9eaf5\\007'; "
+                     f"cd {q} || exec bash; "
                      "if command -v claude >/dev/null 2>&1; then exec claude --permission-mode auto; "
                      "else echo '[终端] 未找到 claude 命令，已进入项目目录，可手动运行 claude'; "
                      "exec bash; fi")
@@ -3579,7 +3662,10 @@ except Exception:
         label = name or f"终端 {idx + 1}"
         base = os.path.basename(path.rstrip("/")) or path
         title = f"{label} — {base}"
-        argv = self._term_terminal_argv(title, inner)
+        bg = fg = None
+        if agent == "claude":
+            bg, fg = "#000000", "#e9eaf5"
+        argv = self._term_terminal_argv(title, inner, bg=bg, fg=fg)
         if not argv:
             messagebox.showinfo(
                 "未找到终端",
@@ -3590,7 +3676,8 @@ except Exception:
         try:
             subprocess.Popen(argv, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True,
-                             cwd=path if os.path.isdir(path) else None)
+                             cwd=path if os.path.isdir(path) else None,
+                             env=_env_with_cli_path(dict(os.environ)))
         except Exception as e:
             messagebox.showerror("启动终端失败", str(e), parent=self)
             self._term_set_status(f"⚠ 启动终端失败：{e}")

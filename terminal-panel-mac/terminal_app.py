@@ -1657,6 +1657,10 @@ class TerminalApp(tk.Tk):
         self._term_light_phase = False
         self._term_light_job = None
         self._term_quick_phrases = []
+        # 活跃置顶：活跃 claude 终端排前，未运行 claude / 不活跃的排后
+        self._term_auto_sort = True
+        self._term_last_order = None
+        self._term_sort_last_apply = 0.0
         self._term_click_poll_job = None
         self._term_x11_pressed = None
         self._term_marker_job = None
@@ -1738,6 +1742,8 @@ class TerminalApp(tk.Tk):
         if isinstance(qp, list):
             self._term_quick_phrases = [
                 v.strip() for v in qp if isinstance(v, str) and v.strip()]
+        if isinstance(data.get("terminal_auto_sort"), bool):
+            self._term_auto_sort = data["terminal_auto_sort"]
 
     def _save_config(self):
         try:
@@ -1760,6 +1766,7 @@ class TerminalApp(tk.Tk):
                 "terminal_names": getattr(self, "_term_names", [""] * 12),
                 "terminal_lights": getattr(self, "_term_light_states", [""] * 12),
                 "terminal_quick_phrases": getattr(self, "_term_quick_phrases", []),
+                "terminal_auto_sort": bool(getattr(self, "_term_auto_sort", True)),
             })
             tmp = self._config_file + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -1853,6 +1860,12 @@ except Exception:
             font=("PingFang SC", 8, "bold"), padx=10, pady=2,
             cursor="hand2")
         self._dir_sync_btn.pack(side=tk.LEFT, padx=(12, 0))
+        self._term_sort_btn = RoundedButton(
+            bar, text="⇅ 活跃置顶",
+            bg=ACCENT if getattr(self, "_term_auto_sort", True) else ENTRY,
+            fg="white", relief=tk.FLAT, font=("PingFang SC", 8),
+            padx=8, pady=2, cursor="hand2", command=self._term_toggle_auto_sort)
+        self._term_sort_btn.pack(side=tk.LEFT, padx=(8, 0))
         tk.Label(bar, text="每终端内嵌真实终端 · 双击 📁 路径 → 运行 claude · 左轨=Claude回复 / 右轨=我的提问（悬停预览·点击跳转）· 右键清除/重命名",
                  bg=PANEL, fg=DIM,
                  font=("PingFang SC", 8)).pack(side=tk.LEFT, padx=(10, 0))
@@ -2589,6 +2602,10 @@ except Exception:
                     self._term_refresh_light(i)
         except Exception:
             pass
+        try:
+            self._term_auto_sort_tick()
+        except Exception:
+            pass
         self._term_light_schedule()
 
     # ── Claude Code hooks：自动同步终端状态灯 ──
@@ -2675,6 +2692,8 @@ except Exception:
         if st == t.get("hook_state", ""):
             return
         t["hook_state"] = st
+        if st in ("working", "blocked"):
+            t["last_active_ts"] = time.time()
         mapped = {"working": "ongoing", "done": "done",
                   "blocked": "issue", "idle": ""}.get(st)
         if mapped is None:
@@ -3398,6 +3417,102 @@ except Exception:
         else:
             self._term_refresh_path_labels()
 
+    # ── 活跃置顶（自动排序）──
+    #   格子显示顺序按终端活跃程度排序，终端下标（路径/名称/状态/进程）保持不变：
+    #   0 = claude 进行中 / 1 = claude 等待处理 / 2 = claude 运行中（空闲/完成）
+    #   3 = 其他 AI 工具运行中 / 4 = 普通终端 / 5 = 未运行
+    #   同档按最近活跃时间排序；每 500ms 检查一次，顺序变化且有 0.8s 冷却才重排。
+
+    _TERM_SORT_COOLDOWN = 0.8
+
+    def _term_is_running(self, idx):
+        t = self._term_cards[idx] if idx < len(self._term_cards) else None
+        if not t or not t.get("started"):
+            return False
+        emu = t.get("emu")
+        if emu is None:
+            return False
+        return bool(getattr(emu, "_alive", False))
+
+    def _term_touch_active(self, idx):
+        t = self._term_cards[idx] if idx < len(self._term_cards) else None
+        if t is not None:
+            t["last_active_ts"] = time.time()
+
+    def _term_activity_rank(self, idx):
+        if not self._term_is_running(idx):
+            return 5
+        t = self._term_cards[idx]
+        mode = t.get("mode") or ""
+        hook = t.get("hook_state") or ""
+        light = (self._term_light_states[idx]
+                 if idx < len(self._term_light_states) else "")
+        if mode == "claude":
+            if hook == "working" or light == "ongoing":
+                return 0
+            if hook == "blocked" or light == "issue":
+                return 1
+            return 2
+        if mode in ("codebuddy", "codex", "opencode"):
+            return 3
+        return 4
+
+    def _term_sort_key(self, idx):
+        t = self._term_cards[idx] if idx < len(self._term_cards) else {}
+        ts = float((t or {}).get("last_active_ts", 0.0) or 0.0)
+        return (self._term_activity_rank(idx), -ts, idx)
+
+    def _term_display_order_for(self, n):
+        """返回格子显示顺序的终端下标列表（活跃置顶开启时按活跃度排序）。"""
+        order = list(range(max(1, min(self._TERM_MAX, int(n)))))
+        if getattr(self, "_term_auto_sort", True):
+            order.sort(key=self._term_sort_key)
+        return order
+
+    def _term_refresh_sort_btn(self):
+        b = getattr(self, "_term_sort_btn", None)
+        if not b:
+            return
+        on = bool(getattr(self, "_term_auto_sort", True))
+        try:
+            b.config(bg=ACCENT if on else ENTRY)
+        except Exception:
+            pass
+
+    def _term_toggle_auto_sort(self):
+        self._term_auto_sort = not bool(getattr(self, "_term_auto_sort", True))
+        self._term_refresh_sort_btn()
+        self._terminal_refresh_ui()
+        try:
+            self._save_config()
+        except Exception:
+            pass
+        if self._term_auto_sort:
+            self._term_set_status(
+                "⇅ 活跃置顶：已开启（活跃的终端排在最前，未运行 claude / 不活跃的排后）")
+        else:
+            self._term_set_status("⇅ 活跃置顶：已关闭（按终端编号顺序显示）")
+
+    def _term_auto_sort_tick(self):
+        try:
+            if str(self._notebook.select()) != str(self._tab_terminal):
+                return
+        except Exception:
+            return
+        if not getattr(self, "_term_auto_sort", True):
+            return
+        if not getattr(self, "_term_container", None) or not self._term_cards:
+            return
+        n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
+        order = self._term_display_order_for(n)
+        if order == getattr(self, "_term_last_order", None):
+            return
+        now = time.time()
+        if now - float(getattr(self, "_term_sort_last_apply", 0.0) or 0.0) < self._TERM_SORT_COOLDOWN:
+            return
+        self._term_sort_last_apply = now
+        self._terminal_refresh_ui()
+
     def _terminal_refresh_ui(self):
         """按终端数量 + 容器尺寸排卡片网格（优先多列：见 _term_layout_for）。"""
         if not getattr(self, "_term_container", None) or not self._term_cards:
@@ -3414,11 +3529,14 @@ except Exception:
         for r in range(rows):
             self._term_container.rowconfigure(r, weight=1, uniform="termrow")
         last_count = n % cols or cols  # 最后一行终端个数（整除则=cols）
+        order = self._term_display_order_for(n)
+        self._term_last_order = list(order)
         for i, card in enumerate(self._term_cards):
             if i >= n:
                 card["card"].grid_remove()
-                continue
-            r, c = divmod(i, cols)
+        for pos, i in enumerate(order):
+            card = self._term_cards[i]
+            r, c = divmod(pos, cols)
             if r == rows - 1 and last_count < cols and cols % last_count == 0:
                 span = cols // last_count
                 c = c * span
@@ -3610,6 +3728,7 @@ except Exception:
             emu.focus_term()
         except Exception:
             pass
+        t["last_active_ts"] = time.time()
         self._term_set_status(
             f"💬 已发送常用语：{self._term_quick_label(text, 40)}")
 
@@ -3932,6 +4051,13 @@ except Exception:
                 on_menu=lambda e, i=idx: self._term_context_menu(
                     i, x_root=e.x_root, y_root=e.y_root))
             emu.pack(fill=tk.BOTH, expand=True)
+            try:
+                emu.text.bind("<Button-1>",
+                              lambda e, i=idx: self._term_touch_active(i), add="+")
+                emu.text.bind("<KeyPress>",
+                              lambda e, i=idx: self._term_touch_active(i), add="+")
+            except Exception:
+                pass
         except Exception as e:
             messagebox.showerror("启动内嵌终端失败", str(e), parent=self)
             self._term_set_status(f"⚠ 启动内嵌终端失败：{e}")
@@ -3941,6 +4067,8 @@ except Exception:
         t["host_hwnd"] = None
         t["xid"] = None
         t["started"] = True
+        if agent:
+            t["last_active_ts"] = time.time()
         t["mode"] = agent or "shell"
         t["cur_path"] = path
         t["tmux_sock"] = ""

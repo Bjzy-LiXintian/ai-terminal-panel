@@ -495,6 +495,10 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_hover_close_job = None
         self._ps_relayout_job = None
         self._ps_last_layout = None
+        # 活跃置顶：活跃 claude 终端排前，未运行 claude / 不活跃的排后
+        self._ps_auto_sort = True
+        self._ps_last_order = None
+        self._ps_sort_last_apply = 0.0
         # 本目录同步按钮（Syncthing REST API，绿=已同步到所有电脑 / 红=有电脑未同步）
         self._dir_sync_btn = None
         self._dir_sync_job = None            # 轮询 after 句柄
@@ -591,6 +595,8 @@ class PowerShellTerminalApp(tk.Tk):
         if isinstance(ps_font_face, str):
             self._ps_font_face = ps_font_face.strip()
         self._ps_claude_in_wt = bool(data.get("powershell_claude_in_wt", False))
+        if isinstance(data.get("powershell_terminal_auto_sort"), bool):
+            self._ps_auto_sort = data["powershell_terminal_auto_sort"]
 
     def _save_config(self):
         try:
@@ -619,6 +625,7 @@ class PowerShellTerminalApp(tk.Tk):
                 "powershell_terminal_target_cols": getattr(self, "_ps_target_cols", 0),
                 "powershell_terminal_font_face": getattr(self, "_ps_font_face", ""),
                 "powershell_claude_in_wt": bool(getattr(self, "_ps_claude_in_wt", False)),
+                "powershell_terminal_auto_sort": bool(getattr(self, "_ps_auto_sort", True)),
             })
             tmp = self._config_file + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -656,6 +663,12 @@ class PowerShellTerminalApp(tk.Tk):
             font=("Microsoft YaHei UI", 8, "bold"), padx=10, pady=2,
             cursor="hand2")
         self._dir_sync_btn.pack(side=tk.LEFT, padx=(12, 0))
+        self._ps_sort_btn = RoundedButton(
+            bar, text="⇅ 活跃置顶",
+            bg=ACCENT if getattr(self, "_ps_auto_sort", True) else ENTRY,
+            fg="white", relief=tk.FLAT, font=("Microsoft YaHei UI", 8),
+            padx=8, pady=2, cursor="hand2", command=self._ps_toggle_auto_sort)
+        self._ps_sort_btn.pack(side=tk.LEFT, padx=(8, 0))
         self._ps_bg_var = tk.StringVar(value=getattr(self, "_ps_bg", "auto"))
         self._ps_bg_btn = RoundedButton(
             bar, text="🎨 背景", bg=ENTRY, fg="white", relief=tk.FLAT,
@@ -1501,7 +1514,8 @@ class PowerShellTerminalApp(tk.Tk):
              "host_frame": host,
              "host_hwnd": None, "hwnd": None, "process": None,
              "orig_parent": None, "orig_style": None, "orig_exstyle": None,
-             "status": "未启动", "started": False, "font_size": None}
+             "status": "未启动", "started": False, "font_size": None,
+             "agent": "", "hook_state": "", "last_active_ts": 0.0}
         host.bind("<Configure>", lambda e, i=idx: self._ps_on_resize(i))
         host.bind("<Button-1>", lambda e, i=idx: self._ps_activate(i))
         self._ps_refresh_note_text(t, idx)
@@ -1624,6 +1638,10 @@ except Exception:
                     self._ps_refresh_light(t, i)
         except Exception:
             pass
+        try:
+            self._ps_auto_sort_tick()
+        except Exception:
+            pass
         self._ps_light_schedule()
 
     # ── Claude Code hooks：自动同步终端状态灯 ──
@@ -1710,6 +1728,8 @@ except Exception:
         if st == t.get("hook_state", ""):
             return
         t["hook_state"] = st
+        if st in ("working", "blocked"):
+            t["last_active_ts"] = time.time()
         mapped = {"working": "ongoing", "done": "done",
                   "blocked": "issue", "idle": ""}.get(st)
         if mapped is None:
@@ -2118,6 +2138,113 @@ except Exception:
                 best = (score, cols, rows)
         return best[1], best[2]
 
+    # ── 活跃置顶（自动排序）──
+    #   格子显示顺序按终端活跃程度排序，终端下标（路径/名称/状态/进程）保持不变：
+    #   0 = claude 进行中 / 1 = claude 等待处理 / 2 = claude 运行中（空闲/完成）
+    #   3 = 其他 AI 工具运行中 / 4 = 普通 PowerShell / 5 = 未运行
+    #   同档按最近活跃时间排序；每 500ms 检查一次，顺序变化且有 0.8s 冷却才重排。
+
+    _PS_SORT_COOLDOWN = 0.8
+
+    def _ps_is_running(self, idx):
+        t = self._ps_term(idx)
+        if not t or not t.get("started") or not t.get("hwnd"):
+            return False
+        try:
+            if not self._get_user32().IsWindow(t["hwnd"]):
+                return False
+        except Exception:
+            return False
+        proc = t.get("process")
+        if proc is not None:
+            try:
+                if proc.poll() is not None:
+                    return False
+            except Exception:
+                pass
+        return True
+
+    def _ps_touch_active(self, idx):
+        t = self._ps_term(idx)
+        if t is not None:
+            t["last_active_ts"] = time.time()
+
+    def _ps_activity_rank(self, idx):
+        if not self._ps_is_running(idx):
+            return 5
+        t = self._ps_term(idx)
+        agent = (t or {}).get("agent") or ""
+        hook = (t or {}).get("hook_state") or ""
+        light = (self._ps_light_states[idx]
+                 if idx < len(self._ps_light_states) else "")
+        if agent == "claude":
+            if hook == "working" or light == "ongoing":
+                return 0
+            if hook == "blocked" or light == "issue":
+                return 1
+            return 2
+        if agent in ("codebuddy", "codex", "opencode"):
+            return 3
+        return 4
+
+    def _ps_sort_key(self, idx):
+        t = self._ps_term(idx) or {}
+        ts = float(t.get("last_active_ts", 0.0) or 0.0)
+        return (self._ps_activity_rank(idx), -ts, idx)
+
+    def _ps_display_order_for(self, n):
+        """返回格子显示顺序的终端下标列表（活跃置顶开启时按活跃度排序）。"""
+        order = list(range(max(1, min(12, int(n)))))
+        if getattr(self, "_ps_auto_sort", True):
+            order.sort(key=self._ps_sort_key)
+        return order
+
+    def _ps_refresh_sort_btn(self):
+        b = getattr(self, "_ps_sort_btn", None)
+        if not b:
+            return
+        on = bool(getattr(self, "_ps_auto_sort", True))
+        try:
+            b.config(bg=ACCENT if on else ENTRY)
+        except Exception:
+            pass
+
+    def _ps_toggle_auto_sort(self):
+        self._ps_auto_sort = not bool(getattr(self, "_ps_auto_sort", True))
+        self._ps_refresh_sort_btn()
+        self._ps_apply_layout()
+        self.after(50, self._ps_resize_visible)
+        try:
+            self._save_config()
+        except Exception:
+            pass
+        try:
+            if self._ps_auto_sort:
+                self._ps_status_var.set(
+                    "⇅ 活跃置顶：已开启（活跃的终端排在最前，未运行 claude / 不活跃的排后）")
+            else:
+                self._ps_status_var.set("⇅ 活跃置顶：已关闭（按终端编号顺序显示）")
+        except Exception:
+            pass
+
+    def _ps_auto_sort_tick(self):
+        if not getattr(self, "_ps_tab_active", False):
+            return
+        if not getattr(self, "_ps_auto_sort", True):
+            return
+        if not getattr(self, "_ps_terminals", None):
+            return
+        n = self._ps_count
+        order = self._ps_display_order_for(n)
+        if order == getattr(self, "_ps_last_order", None):
+            return
+        now = time.time()
+        if now - float(getattr(self, "_ps_sort_last_apply", 0.0) or 0.0) < self._PS_SORT_COOLDOWN:
+            return
+        self._ps_sort_last_apply = now
+        self._ps_apply_layout()
+        self.after(50, self._ps_resize_visible)
+
     def _ps_apply_layout(self):
         """按数量 + 容器尺寸把前 _ps_count 个终端平铺进网格，其余 grid_remove 隐藏
         （保留已运行进程）；最后一行不满时用 columnspan 拉伸填满（可整除时）。"""
@@ -2133,11 +2260,14 @@ except Exception:
         for r in range(rows):
             self._ps_hosts_container.rowconfigure(r, weight=1, uniform="psrow")
         last_count = n % cols or cols   # 最后一行终端个数（整除则=cols）
+        order = self._ps_display_order_for(n)
+        self._ps_last_order = list(order)
         for i, t in enumerate(self._ps_terminals):
             if i >= n:
                 t["cell"].grid_remove()
-                continue
-            r, c = divmod(i, cols)
+        for pos, i in enumerate(order):
+            t = self._ps_terminals[i]
+            r, c = divmod(pos, cols)
             if r == rows - 1 and last_count < cols and cols % last_count == 0:
                 span = cols // last_count
                 t["cell"].grid(row=r, column=c * span, columnspan=span,
@@ -2213,8 +2343,10 @@ except Exception:
         if idx < 0 or idx >= self._ps_count:
             return
         self._ps_active = idx
+        t = self._ps_term(idx)
+        if t is not None:
+            t["last_active_ts"] = time.time()
         self._ps_refresh_term_buttons()
-        t = self._ps_term()
         if not t:
             return
         self._ps_status_var.set(t["status"])
@@ -2278,6 +2410,8 @@ except Exception:
         if agent not in ("", "claude", "codebuddy", "codex", "opencode"):
             agent = ""
         t["agent"] = agent
+        if agent:
+            t["last_active_ts"] = time.time()
         if agent == "claude":
             # PowerShell 单引号字符串转义：' → ''；Set-Location -LiteralPath 支持任意路径
             esc = cwd.replace("'", "''")
@@ -3131,6 +3265,7 @@ except Exception:
             return
         if not text:
             return
+        t["last_active_ts"] = time.time()
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         k32 = self._ps_console_api()
         hin = hout = None
@@ -3884,6 +4019,8 @@ except Exception:
         t["orig_style"] = None
         t["orig_exstyle"] = None
         t["started"] = False
+        t["agent"] = ""
+        t["hook_state"] = ""
         t["status"] = "未启动"
 
     def _ps_cleanup(self, silent=False):

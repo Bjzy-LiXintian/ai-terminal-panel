@@ -761,6 +761,13 @@ def _qa_match_norm(text):
     return re.sub(r"[\W_]+", "", text)
 
 
+def _pane_is_prompt_line(line):
+    """判断 tmux 画面行是否是用户提问行（ASCII/UNICODE 提示符）。"""
+    s = (line or "").lstrip()
+    return (s.startswith("❯") or s.startswith(">")
+            or s.startswith("┃") or s.startswith("│"))
+
+
 def _claude_clean_user_text(text):
     if not isinstance(text, str):
         return ""
@@ -882,6 +889,192 @@ def find_latest_claude_transcript(project_path, min_mtime=0.0):
             best_t = mt
             best = p
     return best
+
+
+# ── CodeBuddy / OpenCode 会话记录解析（终端侧边问答标记用） ──
+
+def _fmt_ms_time(ms):
+    """毫秒时间戳 → 本地 'MM-DD HH:MM'。"""
+    try:
+        return datetime.datetime.fromtimestamp(float(ms) / 1000.0).strftime("%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def codebuddy_projects_root():
+    base = os.environ.get("CODEBUDDY_CONFIG_DIR") or os.path.join(
+        os.path.expanduser("~"), ".codebuddy")
+    return os.path.join(base, "projects")
+
+
+def codebuddy_project_dir_for_path(path):
+    """CodeBuddy 项目目录名：路径斜杠→'-'（保留空格），兼容旧版非字母数字→'-'。"""
+    try:
+        abspath = os.path.abspath(path or "")
+    except Exception:
+        abspath = ""
+    root = codebuddy_projects_root()
+    dashed = abspath.lstrip("/\\").replace("/", "-").replace("\\", "-")
+    safe = re.sub(r"[^A-Za-z0-9]", "-", abspath)
+    cands = [dashed, safe, safe.lstrip("-")]
+    for slug in cands:
+        if slug:
+            d = os.path.join(root, slug)
+            if os.path.isdir(d):
+                return d
+    return os.path.join(root, dashed or safe)
+
+
+def find_latest_codebuddy_transcript(project_path, min_mtime=0.0):
+    d = codebuddy_project_dir_for_path(project_path)
+    try:
+        names = [n for n in os.listdir(d) if n.endswith(".jsonl")]
+    except Exception:
+        return ""
+    best = ""
+    best_t = 0.0
+    for n in names:
+        p = os.path.join(d, n)
+        try:
+            mt = os.path.getmtime(p)
+        except Exception:
+            continue
+        if mt < min_mtime:
+            continue
+        if mt > best_t:
+            best_t = mt
+            best = p
+    return best
+
+
+def parse_codebuddy_transcript(transcript_path):
+    """解析 CodeBuddy 会话 JSONL → 与 Claude 相同结构的 turns 列表。"""
+    turns = []
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+    except Exception:
+        return turns
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(d, dict) or d.get("type") != "message":
+            continue
+        role = d.get("role")
+        content = d.get("content")
+        parts = []
+        if isinstance(content, list):
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") in ("input_text", "output_text", "text"):
+                    t = b.get("text")
+                    if t:
+                        parts.append(t)
+        elif isinstance(content, str):
+            parts.append(content)
+        text = "\n".join(parts).strip()
+        if not text:
+            continue
+        ts = _fmt_ms_time(d.get("timestamp"))
+        if role == "user":
+            turns.append({"q": text, "a": "", "q_time": ts, "a_time": ""})
+        elif role == "assistant":
+            if turns:
+                cur = turns[-1]
+                cur["a"] = (cur["a"] + "\n\n" + text) if cur["a"] else text
+                if ts:
+                    cur["a_time"] = ts
+            else:
+                turns.append({"q": "（会话开始）", "a": text,
+                              "q_time": ts, "a_time": ts})
+    return turns
+
+
+def opencode_db_path():
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "opencode", "opencode.db")
+
+
+def parse_opencode_transcript(db_path, project_path, min_ms=0):
+    """从 OpenCode SQLite 库读取该目录当前会话 → turns 列表。"""
+    turns = []
+    if not db_path or not os.path.isfile(db_path):
+        return turns
+    con = None
+    try:
+        import sqlite3
+        import urllib.parse
+        uri = "file:" + urllib.parse.quote(os.path.abspath(db_path)) + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=0.3)
+        cur = con.cursor()
+        rows = cur.execute(
+            "select id, directory from session where parent_id is null "
+            "and time_updated >= ? order by time_updated desc limit 50",
+            (int(min_ms or 0),)).fetchall()
+        want = os.path.normpath(os.path.abspath(project_path or "")) if project_path else ""
+        sid = ""
+        for row in rows:
+            if not want or os.path.normpath(str(row[1] or "")) == want:
+                sid = row[0]
+                break
+        if not sid:
+            return turns
+        msgs = cur.execute(
+            "select id, time_created, data from message where session_id=? "
+            "order by time_created, rowid", (sid,)).fetchall()
+        parts = cur.execute(
+            "select message_id, data from part where session_id=? "
+            "order by time_created, rowid", (sid,)).fetchall()
+        pm = {}
+        for mid, pdata in parts:
+            try:
+                pd = json.loads(pdata)
+            except Exception:
+                continue
+            pm.setdefault(mid, []).append(pd)
+        for mid, tc, mdata in msgs:
+            try:
+                m = json.loads(mdata)
+            except Exception:
+                continue
+            role = m.get("role")
+            texts = []
+            for pd in pm.get(mid, []):
+                if (pd.get("type") == "text" and not pd.get("synthetic")
+                        and pd.get("text")):
+                    texts.append(pd["text"])
+            text = "\n\n".join(texts).strip()
+            if not text:
+                continue
+            ts = _fmt_ms_time(tc)
+            if role == "user":
+                turns.append({"q": text, "a": "", "q_time": ts, "a_time": ""})
+            elif role == "assistant":
+                if turns:
+                    cur_t = turns[-1]
+                    cur_t["a"] = ((cur_t["a"] + "\n\n" + text)
+                                  if cur_t["a"] else text)
+                    if ts:
+                        cur_t["a_time"] = ts
+                else:
+                    turns.append({"q": "（会话开始）", "a": text,
+                                  "q_time": ts, "a_time": ts})
+    except Exception:
+        pass
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    return turns
 
 
 class _FakeNotebook:
@@ -2447,7 +2640,7 @@ export const BjzyTermState = async () => {
 
     _TERM_MARKER_MS = 1000
 
-    def _term_tmux_conf_path(self, idx):
+    def _term_tmux_conf_path(self, idx, mouse_on=False):
         """写一份专用 tmux 配置（无状态栏/无前缀键/保留滚动历史），返回路径。"""
         import tempfile
         try:
@@ -2457,7 +2650,7 @@ export const BjzyTermState = async () => {
             conf = (
                 "set -g status off\n"
                 "set -g prefix None\n"
-                "set -g mouse off\n"
+                + ("set -g mouse on\n" if mouse_on else "set -g mouse off\n") +
                 "set -g escape-time 0\n"
                 "set -g history-limit 10000\n"
                 "set -g default-terminal \"tmux-256color\"\n"
@@ -2527,15 +2720,16 @@ export const BjzyTermState = async () => {
         self._term_marker_schedule()
 
     def _term_resolve_transcript(self, idx):
-        """确定该终端当前对应的 claude 会话 JSONL：优先 hooks 写下的 transcript_path，回退目录最新文件。"""
+        """确定该终端当前对应的会话记录（claude/codebuddy JSONL）：优先 hooks 写下的 transcript_path，回退目录最新文件。"""
         if idx < 0 or idx >= len(self._term_cards):
             return "", ""
         t = self._term_cards[idx]
+        mode = t.get("mode") or ""
         path = t.get("cur_path") or ""
         if not path and idx < len(self._term_paths):
             path = self._term_paths[idx].strip()
         sf = t.get("state_file")
-        if sf:
+        if sf and mode in ("claude", "codebuddy"):
             try:
                 with open(sf + ".session", "r", encoding="utf-8") as f:
                     info = json.load(f)
@@ -2547,25 +2741,56 @@ export const BjzyTermState = async () => {
                     return tp, "hook"
                 sid = info.get("session_id") or ""
                 if sid and path:
-                    cand = os.path.join(
-                        claude_project_dir_for_path(path), sid + ".jsonl")
+                    root = (claude_project_dir_for_path(path)
+                            if mode == "claude"
+                            else codebuddy_project_dir_for_path(path))
+                    cand = os.path.join(root, sid + ".jsonl")
                     if os.path.isfile(cand):
                         return cand, "hook"
-        # 普通 shell 终端（未运行 claude）不显示问答标记，避免蹭到同目录别的会话
-        if t.get("mode") != "claude":
+        # 普通 shell 终端（未运行 AI 工具）不显示问答标记，避免蹭到同目录别的会话
+        if mode not in ("claude", "codebuddy"):
             return "", ""
         if not path or not os.path.isdir(path):
             return "", ""
-        started = float(t.get("claude_started_ts") or 0.0)
-        tp = find_latest_claude_transcript(
-            path, min_mtime=(started - 3.0 if started else 0.0))
+        started = float(t.get("agent_started_ts")
+                        or t.get("claude_started_ts") or 0.0)
+        if mode == "codebuddy":
+            tp = find_latest_codebuddy_transcript(
+                path, min_mtime=(started - 3.0 if started else 0.0))
+        else:
+            tp = find_latest_claude_transcript(
+                path, min_mtime=(started - 3.0 if started else 0.0))
         return tp, ("latest" if tp else "")
 
     def _term_turns(self, idx, force=False):
-        """读取并缓存该终端会话的 turns（按 JSONL mtime/size 判断是否变化）。"""
+        """读取并缓存该终端会话的 turns（按记录文件 mtime/size 判断是否变化）。"""
         if idx < 0 or idx >= len(self._term_cards):
             return []
         t = self._term_cards[idx]
+        mode = t.get("mode") or ""
+        if mode == "opencode":
+            db = opencode_db_path()
+            key_parts = []
+            for p in (db, db + "-wal"):
+                try:
+                    st = os.stat(p)
+                    key_parts.append((st.st_mtime_ns, st.st_size))
+                except Exception:
+                    key_parts.append(None)
+            key = (db, tuple(key_parts), t.get("agent_started_ts") or 0.0,
+                   t.get("cur_path") or "")
+            if not force and key == t.get("transcript_key"):
+                return t.get("turns") or []
+            path = t.get("cur_path") or ""
+            if not path and idx < len(self._term_paths):
+                path = self._term_paths[idx].strip()
+            started = float(t.get("agent_started_ts") or 0.0)
+            min_ms = int(started * 1000) - 3000 if started else 0
+            turns = parse_opencode_transcript(db, path, min_ms=min_ms)
+            t["transcript_key"] = key
+            t["transcript"] = db
+            t["turns"] = turns
+            return turns
         tp, _src = self._term_resolve_transcript(idx)
         if not tp:
             if t.get("turns") or t.get("transcript_key"):
@@ -2580,7 +2805,10 @@ export const BjzyTermState = async () => {
             key = (tp, 0, 0)
         if not force and key == t.get("transcript_key"):
             return t.get("turns") or []
-        turns = parse_claude_transcript(tp)
+        if mode == "codebuddy":
+            turns = parse_codebuddy_transcript(tp)
+        else:
+            turns = parse_claude_transcript(tp)
         t["transcript_key"] = key
         t["transcript"] = tp
         t["turns"] = turns
@@ -2709,6 +2937,12 @@ export const BjzyTermState = async () => {
             s = s[:limit].rstrip() + "…"
         return s or "（空）"
 
+    @staticmethod
+    def _term_agent_label(t):
+        return {"claude": "Claude", "codebuddy": "CodeBuddy",
+                "opencode": "OpenCode", "codex": "Codex"}.get(
+                    (t or {}).get("mode") or "", "AI")
+
     def _term_rail_show_tip(self, idx, side, ti):
         t = self._term_cards[idx]
         turns = t.get("turns") or []
@@ -2716,7 +2950,7 @@ export const BjzyTermState = async () => {
             return
         turn = turns[ti]
         if side == "a":
-            title = f"🤖 Claude 回复 · 第 {ti + 1} 轮"
+            title = f"🤖 {self._term_agent_label(t)} 回复 · 第 {ti + 1} 轮"
             tm = turn.get("a_time") or ""
             body = self._term_marker_preview(turn.get("a"))
         else:
@@ -2789,19 +3023,18 @@ export const BjzyTermState = async () => {
     @staticmethod
     def _pane_contains(cap_raw, side, sig):
         """在 tmux capture-pane 文本里找目标签名。
-        q：只匹配以 ❯ 开头的用户消息行（含顶部 sticky 提问行），并把该行及后几行拼起来
-           以兼容多行提问；a：整屏归一化后做子串匹配。"""
+        q：优先匹配提示符行（Claude ❯ / codebuddy > / opencode ┃），并把该行及后几行拼起来
+           以兼容多行提问；找不到再回退整屏归一化子串匹配。"""
         if not cap_raw or not sig:
             return False
         lines = cap_raw.splitlines()
         if side == "q":
             norms = [_qa_match_norm(ln) for ln in lines]
             for i, ln in enumerate(lines):
-                if ln.lstrip().startswith("❯"):
+                if _pane_is_prompt_line(ln):
                     cand = "".join(norms[i:i + 4])
                     if sig in cand:
                         return True
-            return False
         return sig in _qa_match_norm(cap_raw)
 
     @staticmethod
@@ -2810,18 +3043,17 @@ export const BjzyTermState = async () => {
         lines = cap_raw.splitlines()
         if side == "q":
             for i, ln in enumerate(lines):
-                if ln.lstrip().startswith("❯"):
+                if _pane_is_prompt_line(ln):
                     cand = "".join(_qa_match_norm(x) for x in lines[i:i + 4])
                     if sig and sig in cand:
                         return i
-            return -1
         acc = []
         total = 0
         for ln in lines:
             l = len(_qa_match_norm(ln))
             acc.append((total, total + l))
             total += l
-        full = _qa_match_norm(cap_raw)
+        full = "".join(_qa_match_norm(ln) for ln in lines)
         pos = full.find(sig)
         if pos < 0:
             return -1
@@ -2870,6 +3102,45 @@ export const BjzyTermState = async () => {
             time.sleep(0.022)
         return False
 
+    def _term_jump_codebuddy(self, sock, side, turn):
+        """CodeBuddy 非 alt-screen：在 tmux 历史缓存里找目标行并进入 copy-mode 滚到该行。"""
+        raw = self._term_tmux_run(sock, "capture-pane", "-t", "main", "-p", "-S", "-")
+        if not raw:
+            return False
+        lines = raw.splitlines()
+        sig = _qa_match_norm(turn.get("q") if side == "q" else turn.get("a"))
+        sig = sig[:20 if side == "q" else 14]
+        if not sig:
+            return False
+        idx = -1
+        if side == "q":
+            for i, ln in enumerate(lines):
+                if _pane_is_prompt_line(ln):
+                    cand = "".join(_qa_match_norm(x) for x in lines[i:i + 4])
+                    if sig in cand:
+                        idx = i
+                        break
+        if idx < 0:
+            idx = self._pane_match_row(raw, "a", sig)
+        if idx < 0:
+            return False
+        hist_s = self._term_tmux_run(
+            sock, "display-message", "-t", "main", "-p", "#{history_size}")
+        try:
+            hist = int((hist_s or "0").strip())
+        except Exception:
+            hist = 0
+        scroll = hist - idx
+        if scroll < 0:
+            scroll = 0
+        if scroll > hist:
+            scroll = hist
+        if scroll > 0:
+            self._term_tmux_run(sock, "copy-mode", "-t", "main")
+            self._term_tmux_run(sock, "send-keys", "-t", "main", "-X",
+                                "goto-line", str(scroll))
+        return True
+
     def _term_marker_jump(self, idx, side, ti):
         """点击标记：后台线程驱动 tmux 把终端滚动到第 ti 轮对应位置。"""
         if idx < 0 or idx >= len(self._term_cards):
@@ -2878,7 +3149,7 @@ export const BjzyTermState = async () => {
         sock = t.get("tmux_sock") or ""
         if not sock:
             self._term_set_status(
-                "⚠ 该终端未运行在 tmux 会话里（请重新点 🤖 claude 启动），无法跳转")
+                "⚠ 该终端未运行在 tmux 会话里（请重新点对应 AI 按钮启动），无法跳转")
             return
         if t.get("jumping"):
             return
@@ -2902,19 +3173,29 @@ export const BjzyTermState = async () => {
         if not candidates:
             self._term_set_status(f"⚠ 第 {ti + 1} 轮没有可定位的文字")
             return
-        label = "Claude 回复" if side == "a" else "我的提问"
+        label = (f"{self._term_agent_label(t)} 回复"
+                 if side == "a" else "我的提问")
+        mode = t.get("mode") or ""
         t["jumping"] = True
         self._term_set_status(f"🔎 正在跳转到第 {ti + 1} 轮 · {label}…")
 
         def work():
             ok = False
-            for c_side, c_sig in candidates:
+            if mode == "codebuddy":
                 try:
-                    if self._term_jump_worker(sock, c_side, c_sig):
-                        ok = True
-                        break
+                    ok = self._term_jump_codebuddy(sock, side, turn)
+                    if not ok and side == "a":
+                        ok = self._term_jump_codebuddy(sock, "q", turn)
                 except Exception:
-                    break
+                    ok = False
+            else:
+                for c_side, c_sig in candidates:
+                    try:
+                        if self._term_jump_worker(sock, c_side, c_sig):
+                            ok = True
+                            break
+                    except Exception:
+                        break
 
             def done():
                 t["jumping"] = False
@@ -3772,7 +4053,7 @@ export const BjzyTermState = async () => {
         tmux_conf = ""
         if tmux:
             sock = f"bjzy_t{os.getpid()}_{idx}"
-            tmux_conf = self._term_tmux_conf_path(idx)
+            tmux_conf = self._term_tmux_conf_path(idx, mouse_on=(agent == "codebuddy"))
         if tmux and tmux_conf:
             self._term_tmux_kill(sock)
             argv = [xterm, "-into", hex(fid), "-T", title, "-u8",
@@ -3805,7 +4086,9 @@ export const BjzyTermState = async () => {
                 os.remove(sess_f)
         except Exception:
             pass
-        t["claude_started_ts"] = time.time() if agent == "claude" else 0.0
+        now_started = time.time() if agent else 0.0
+        t["claude_started_ts"] = now_started if agent == "claude" else 0.0
+        t["agent_started_ts"] = now_started
         env["BJZY_TERM_STATE"] = sf
         if agent == "opencode":
             pp = self._term_opencode_plugin_path()

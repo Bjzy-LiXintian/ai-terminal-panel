@@ -26,6 +26,7 @@ import re
 import json
 import time
 import math
+import random
 import shlex
 import shutil
 import signal
@@ -925,9 +926,8 @@ class TerminalApp(tk.Tk):
         self._term_light_states = [""] * 12
         self._term_light_phase = False
         self._term_light_job = None
-        self._term_breath_phase = 0.0
-        self._term_breath_last = time.time()
-        self._term_breath_job = None
+        self._term_matrix_last = 0.0
+        self._term_matrix_job = None
         self._term_quick_phrases = []
         self._term_click_poll_job = None
         self._term_x11_pressed = None
@@ -1159,7 +1159,7 @@ except Exception:
             pass
         self._term_watchdog_schedule()
         self._term_light_schedule()
-        self._term_breath_schedule(self._TERM_BREATH_IDLE_MS)
+        self._term_matrix_schedule(self._TERM_MATRIX_IDLE_MS)
         self._term_marker_schedule()
         self._term_click_poll_schedule()
         self._dir_sync_start()
@@ -1777,197 +1777,243 @@ except Exception:
     _TERM_LIGHT_OFF = "#4a5066"
     _TERM_LIGHT_ORDER = ["", "ongoing", "done", "issue"]
     # 完成后外圈跑马灯绿色边框（track=底轨暗绿，run=绕圈亮绿）
-    # 完成后整个终端卡片/终端背景浅绿色呼吸（暗色 → 浅绿正弦呼吸）
-    _TERM_BREATH_TARGET = "#7dffb0"
-    _TERM_BREATH_MAX = 0.55
-    _TERM_BREATH_PERIOD_S = 2.6
-    _TERM_BREATH_MS = 50
-    _TERM_BREATH_IDLE_MS = 120
+    # ── 完成后：黑客帝国数字代码雨（整窗黑底绿码翻动）──
+    #   done 状态时在卡片最上层覆盖 Canvas：黑底 + 多列绿色字符自上而下掉落，
+    #   头部亮白绿、尾部渐暗、字符不断随机翻动；点击覆盖层关闭并聚焦终端。
+    _TERM_MATRIX_MS = 50          # 约 20fps
+    _TERM_MATRIX_IDLE_MS = 120
+    _TERM_MATRIX_BG = "#000000"
+    _TERM_MATRIX_HEAD = "#d9ffe4"
+    _TERM_MATRIX_C1 = "#00ff66"
+    _TERM_MATRIX_C2 = "#00c853"
+    _TERM_MATRIX_C3 = "#0a6b2d"
+    _TERM_MATRIX_GLYPHS = ("ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉ"
+                           "ﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789")
 
-    @staticmethod
-    def _term_breath_mix(c1, c2, f):
+    def _term_matrix_font(self):
+        if getattr(self, "_term_matrix_font_obj", None) is not None:
+            return self._term_matrix_font_obj
+        import tkinter.font as tkfont
         try:
-            a = str(c1).lstrip("#")
-            b = str(c2).lstrip("#")
-            if len(a) != 6 or len(b) != 6:
-                return c1
-            r1, g1, b1 = int(a[0:2], 16), int(a[2:4], 16), int(a[4:6], 16)
-            r2, g2, b2 = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
-            f = max(0.0, min(1.0, float(f)))
-            r = int(round(r1 + (r2 - r1) * f))
-            g = int(round(g1 + (g2 - g1) * f))
-            bl = int(round(b1 + (b2 - b1) * f))
-            return "#%02x%02x%02x" % (max(0, min(255, r)),
-                                      max(0, min(255, g)),
-                                      max(0, min(255, bl)))
+            fams = set(tkfont.families())
         except Exception:
-            return c1
-
-    def _term_breath_schedule(self, delay=None):
+            fams = set()
+        fam = None
+        for cand in ("Noto Sans Mono CJK SC", "Noto Sans CJK SC",
+                     "DejaVu Sans Mono"):
+            if cand in fams:
+                fam = cand
+                break
+        if fam is None:
+            try:
+                fam = tkfont.nametofont("TkFixedFont").actual("family")
+            except Exception:
+                fam = "TkFixedFont"
         try:
-            if getattr(self, "_term_breath_job", None):
+            f = tkfont.Font(family=fam, size=10, weight="bold")
+        except Exception:
+            f = None
+        self._term_matrix_font_obj = f
+        return f
+
+    def _term_matrix_schedule(self, delay=None):
+        try:
+            if getattr(self, "_term_matrix_job", None):
                 try:
-                    self.after_cancel(self._term_breath_job)
+                    self.after_cancel(self._term_matrix_job)
                 except Exception:
                     pass
-            self._term_breath_job = self.after(
-                self._TERM_BREATH_MS if delay is None else delay,
-                self._term_breath_tick)
+            self._term_matrix_job = self.after(
+                self._TERM_MATRIX_MS if delay is None else delay,
+                self._term_matrix_tick)
         except Exception:
-            self._term_breath_job = None
+            self._term_matrix_job = None
 
-    def _term_breath_kick(self):
-        """状态切到 done 时立即唤醒呼吸动画循环，避免等待空闲轮询间隔。"""
+    def _term_matrix_kick(self):
+        """状态切到 done 时立即唤醒数字雨循环，避免等待空闲轮询间隔。"""
         try:
-            if getattr(self, "_term_breath_job", None):
+            if getattr(self, "_term_matrix_job", None):
                 try:
-                    self.after_cancel(self._term_breath_job)
+                    self.after_cancel(self._term_matrix_job)
                 except Exception:
                     pass
-            self._term_breath_job = self.after(0, self._term_breath_tick)
+            self._term_matrix_job = self.after(0, self._term_matrix_tick)
         except Exception:
             pass
 
-    def _term_breath_tick(self):
-        self._term_breath_job = None
+    def _term_matrix_init_cols(self, idx, w, h):
+        cards = getattr(self, "_term_cards", None) or []
+        if idx < 0 or idx >= len(cards):
+            return
+        t = cards[idx]
+        font = self._term_matrix_font()
+        try:
+            cw = max(10, int(font.measure("0") * 1.55)) if font else 12
+            ch = max(13, int(font.metrics("linespace")) + 1) if font else 16
+        except Exception:
+            cw, ch = 12, 16
+        ncols = max(1, int(w // cw))
+        rows = max(2, int(h // ch) + 2)
+        glyphs = self._TERM_MATRIX_GLYPHS
+        cols = []
+        for ci in range(ncols):
+            length = random.randint(8, 20)
+            cols.append({
+                "x": ci * cw + cw * 0.5,
+                "y": random.uniform(-rows * 0.9, rows * 0.8),
+                "speed": random.uniform(5.0, 14.0),
+                "length": length,
+                "chars": [random.choice(glyphs) for _ in range(length)],
+            })
+        t["matrix_cols"] = cols
+        t["matrix_geom"] = (w, h, cw, ch, font, rows)
+
+    def _term_matrix_start(self, idx):
+        cards = getattr(self, "_term_cards", None) or []
+        if idx < 0 or idx >= len(cards):
+            return False
+        t = cards[idx]
+        c = t.get("matrix")
+        if c is None:
+            return False
+        try:
+            c.place(x=0, y=0, relwidth=1, relheight=1)
+            c.tk.call("raise", c._w)
+        except Exception:
+            return False
+        try:
+            c.update_idletasks()
+        except Exception:
+            pass
+        w = max(int(c.winfo_width()), int(t["card"].winfo_width()))
+        h = max(int(c.winfo_height()), int(t["card"].winfo_height()))
+        if w < 24 or h < 24:
+            return False
+        t["matrix_active"] = True
+        self._term_matrix_init_cols(idx, w, h)
+        return True
+
+    def _term_matrix_stop(self, idx):
+        cards = getattr(self, "_term_cards", None) or []
+        if idx < 0 or idx >= len(cards):
+            return
+        t = cards[idx]
+        t["matrix_active"] = False
+        t["matrix_cols"] = None
+        t["matrix_geom"] = None
+        c = t.get("matrix")
+        if c is not None:
+            try:
+                c.delete("all")
+                c.place_forget()
+            except Exception:
+                pass
+
+    def _term_matrix_dismiss(self, idx):
+        """点击数字雨覆盖层：关闭效果并聚焦终端。"""
+        cards = getattr(self, "_term_cards", None) or []
+        if idx < 0 or idx >= len(cards):
+            return
+        cards[idx]["matrix_dismissed"] = True
+        self._term_matrix_stop(idx)
+        try:
+            self._term_focus(idx)
+        except Exception:
+            pass
+
+    def _term_matrix_resize(self, idx, w, h):
+        cards = getattr(self, "_term_cards", None) or []
+        if idx < 0 or idx >= len(cards):
+            return
+        t = cards[idx]
+        if not t.get("matrix_active"):
+            return
+        geom = t.get("matrix_geom")
+        if geom and abs(geom[0] - w) <= 2 and abs(geom[1] - h) <= 2:
+            return
+        if w >= 24 and h >= 24:
+            self._term_matrix_init_cols(idx, w, h)
+
+    def _term_matrix_draw(self, idx, dt):
+        cards = getattr(self, "_term_cards", None) or []
+        if idx < 0 or idx >= len(cards):
+            return
+        t = cards[idx]
+        c = t.get("matrix")
+        cols = t.get("matrix_cols")
+        geom = t.get("matrix_geom")
+        if c is None or not cols or not geom:
+            return
+        w, h, cw, ch, font, rows = geom
+        glyphs = self._TERM_MATRIX_GLYPHS
+        try:
+            c.delete("rain")
+            for col in cols:
+                col["y"] += col["speed"] * max(0.0, dt)
+                if col["y"] - col["length"] > rows:
+                    length = random.randint(8, 20)
+                    col["y"] = -random.uniform(0.0, 6.0)
+                    col["speed"] = random.uniform(5.0, 14.0)
+                    col["length"] = length
+                    col["chars"] = [random.choice(glyphs) for _ in range(length)]
+                chars = col["chars"]
+                length = col["length"]
+                for _ in range(max(1, length // 8)):
+                    chars[random.randrange(length)] = random.choice(glyphs)
+                # 头部字符偶尔翻动
+                if random.random() < 0.35:
+                    chars[0] = random.choice(glyphs)
+                head = col["y"]
+                x = col["x"]
+
+                def draw_seg(a, b, color):
+                    if a >= length:
+                        return
+                    b = min(b, length - 1)
+                    if b < a:
+                        return
+                    txt = "\n".join(chars[a:b + 1])
+                    y = (head - a) * ch
+                    c.create_text(x, y, text=txt, fill=color, font=font,
+                                  anchor="n", tags="rain")
+
+                draw_seg(0, 0, self._TERM_MATRIX_HEAD)
+                draw_seg(1, 3, self._TERM_MATRIX_C1)
+                draw_seg(4, 7, self._TERM_MATRIX_C2)
+                draw_seg(8, length - 1, self._TERM_MATRIX_C3)
+        except Exception:
+            pass
+
+    def _term_matrix_tick(self):
+        self._term_matrix_job = None
         active = False
         try:
+            now = time.time()
+            last = float(getattr(self, "_term_matrix_last", now) or now)
+            dt = max(0.0, min(0.2, now - last))
+            self._term_matrix_last = now
             cards = getattr(self, "_term_cards", None) or []
-            n = min(int(getattr(self, "_term_count", 1)), len(cards))
             states = getattr(self, "_term_light_states", []) or []
-            done = [i for i in range(n)
-                    if i < len(states) and states[i] == "done"]
-            active = bool(done)
-            if active:
-                now = time.time()
-                last = float(getattr(self, "_term_breath_last", now) or now)
-                dt = max(0.0, min(0.2, now - last))
-                self._term_breath_last = now
-                self._term_breath_phase = (
-                    float(getattr(self, "_term_breath_phase", 0.0))
-                    + dt / self._TERM_BREATH_PERIOD_S) % 1.0
-                self._term_breath_frame = int(getattr(self, "_term_breath_frame", 0)) + 1
-                for i in done:
-                    self._term_breath_draw(i)
-            else:
-                self._term_breath_last = time.time()
+            n = min(int(getattr(self, "_term_count", 1)), len(cards))
+            for i, t in enumerate(cards):
+                st = states[i] if (i < n and i < len(states)) else ""
+                if st != "done":
+                    if t.get("matrix_dismissed"):
+                        t["matrix_dismissed"] = False
+                    if t.get("matrix_active"):
+                        self._term_matrix_stop(i)
+                    continue
+                if t.get("matrix_dismissed"):
+                    continue
+                active = True
+                if not t.get("matrix_active"):
+                    if not self._term_matrix_start(i):
+                        continue
+                self._term_matrix_draw(i, dt)
         except Exception:
             pass
-        self._term_breath_schedule(self._TERM_BREATH_MS if active
-                                   else self._TERM_BREATH_IDLE_MS)
-
-    def _term_breath_collect(self, t):
-        wlist = []
-        def visit(w):
-            try:
-                keys = set(w.keys())
-            except Exception:
-                keys = set()
-            if ("background" in keys
-                    and not isinstance(w, (RoundedButton, SlimScrollbar))):
-                try:
-                    base = str(w.cget("background"))
-                except Exception:
-                    base = ""
-                if base:
-                    wlist.append([w, base, None])
-            try:
-                for ch in w.winfo_children():
-                    visit(ch)
-            except Exception:
-                pass
-        try:
-            visit(t["card"])
-        except Exception:
-            pass
-        return wlist
-
-    def _term_pane_bg(self, idx, color):
-        """经 tmux window-style 改变内嵌终端整块背景（None=恢复默认）。"""
-        cards = getattr(self, "_term_cards", None) or []
-        if idx < 0 or idx >= len(cards):
-            return
-        sock = cards[idx].get("tmux_sock") or ""
-        if not sock:
-            return
-        tmux = shutil.which("tmux")
-        if not tmux:
-            return
-        try:
-            args = [tmux, "-L", sock]
-            if color is None:
-                args += ["set-option", "-w", "-u", "window-style", ";",
-                         "set-option", "-w", "-u", "window-active-style"]
-            else:
-                args += ["set-option", "-w", "window-style", "bg=" + color, ";",
-                         "set-option", "-w", "window-active-style", "bg=" + color]
-            subprocess.Popen(args, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
-        except Exception:
-            pass
-
-    def _term_breath_restore(self, idx):
-        cards = getattr(self, "_term_cards", None) or []
-        if idx < 0 or idx >= len(cards):
-            return
-        t = cards[idx]
-        wlist = t.get("breath_widgets") or []
-        for rec in wlist:
-            try:
-                rec[0].configure(bg=rec[1])
-            except Exception:
-                pass
-        t["breath_widgets"] = None
-        if t.get("breath_pane_color") is not None:
-            try:
-                self._term_pane_bg(idx, None)
-            except Exception:
-                pass
-        t["breath_pane_color"] = None
-
-    def _term_breath_draw(self, idx):
-        """done（完成）状态：整个终端卡片/终端背景浅绿色呼吸。"""
-        cards = getattr(self, "_term_cards", None) or []
-        if idx < 0 or idx >= len(cards):
-            return
-        t = cards[idx]
-        try:
-            st = (self._term_light_states[idx]
-                  if idx < len(self._term_light_states) else "")
-            if st != "done":
-                self._term_breath_restore(idx)
-                return
-            phase = float(getattr(self, "_term_breath_phase", 0.0))
-            amp = self._TERM_BREATH_MAX * 0.5 * (1.0 - math.cos(2.0 * math.pi * phase))
-            wlist = t.get("breath_widgets")
-            if not wlist:
-                wlist = self._term_breath_collect(t)
-                t["breath_widgets"] = wlist
-            for rec in wlist:
-                col = self._term_breath_mix(rec[1], self._TERM_BREATH_TARGET, amp)
-                if col != rec[2]:
-                    try:
-                        rec[0].configure(bg=col)
-                    except Exception:
-                        try:
-                            rec[0].configure(background=col)
-                        except Exception:
-                            pass
-                    rec[2] = col
-            frame = int(getattr(self, "_term_breath_frame", 0))
-            if t.get("breath_pane_color") is None or (frame % 2 == 0):
-                try:
-                    palette = self._app_themes.get(self._app_theme.get(), {}) or {}
-                except Exception:
-                    palette = {}
-                base_term = ("#000000" if t.get("mode") == "claude"
-                             else palette.get("CANVAS", CANVAS))
-                col = self._term_breath_mix(base_term, self._TERM_BREATH_TARGET, amp)
-                if col != t.get("breath_pane_color"):
-                    self._term_pane_bg(idx, col)
-                    t["breath_pane_color"] = col
-        except Exception:
-            pass
+        self._term_matrix_schedule(self._TERM_MATRIX_MS if active
+                                   else self._TERM_MATRIX_IDLE_MS)
 
     def _term_light_cycle(self, idx, event=None):
         cur = self._term_light_states[idx] if idx < len(self._term_light_states) else ""
@@ -2012,10 +2058,11 @@ except Exception:
             c.create_oval(4, 4, 14, 14, fill=color, outline=color)
         except Exception:
             pass
-        self._term_breath_draw(idx)
         if (self._term_light_states[idx]
                 if idx < len(self._term_light_states) else "") == "done":
-            self._term_breath_kick()
+            self._term_matrix_kick()
+        else:
+            self._term_matrix_stop(idx)
 
     def _term_light_menu(self, idx, event):
         menu = tk.Menu(self, tearoff=0)
@@ -2165,6 +2212,7 @@ except Exception:
 
     _TERM_OPENCODE_PLUGIN = r'''import fs from "node:fs"
 const statePath = process.env.BJZY_TERM_STATE
+let activeSID = ""
 function writeState(s) {
   if (!statePath) return
   try {
@@ -2173,27 +2221,37 @@ function writeState(s) {
     fs.renameSync(tmp, statePath)
   } catch (e) {}
 }
+function mine(sid) {
+  return !activeSID || !sid || sid === activeSID
+}
 export const BjzyTermState = async () => {
   return {
     event: async ({ event }) => {
       try {
         const type = (event && event.type) || ""
         const props = (event && event.properties) || {}
+        if (!mine(props.sessionID)) return
         if (type === "session.idle") {
           writeState("done")
         } else if (type === "session.status") {
           const st = props.status && props.status.type
           if (st === "busy") writeState("working")
           else if (st === "idle") writeState("done")
-        } else if (type === "message.updated") {
-          const info = props.info || {}
-          if (info.role === "user") writeState("working")
         }
       } catch (e) {}
     },
-    "chat.message": async () => { writeState("working") },
-    "tool.execute.before": async () => { writeState("working") },
-    "tool.execute.after": async () => { writeState("working") },
+    "chat.message": async (input) => {
+      try {
+        if (input && input.sessionID) activeSID = input.sessionID
+      } catch (e) {}
+      writeState("working")
+    },
+    "tool.execute.before": async (input) => {
+      if (mine(input && input.sessionID)) writeState("working")
+    },
+    "tool.execute.after": async (input) => {
+      if (mine(input && input.sessionID)) writeState("working")
+    },
   }
 }
 '''
@@ -2366,8 +2424,15 @@ export const BjzyTermState = async () => {
                        lambda e, i=idx, s=_side: self._term_rail_click(i, s, e))
             _rail.bind("<Button-3>",
                        lambda e, i=idx: self._term_context_menu(i, e))
+        matrix = tk.Canvas(card, bg="#000000", highlightthickness=0, bd=0,
+                           takefocus=0)
+        matrix.bind("<Button-1>", lambda e, i=idx: self._term_matrix_dismiss(i))
+        matrix.bind("<Configure>",
+                    lambda e, i=idx: self._term_matrix_resize(i, e.width, e.height))
         return {"card": card, "name_label": name_lbl, "path_label": path_lbl,
-                "light": light,
+                "light": light, "matrix": matrix,
+                "matrix_active": False, "matrix_dismissed": False,
+                "matrix_cols": None, "matrix_geom": None,
                 "left_rail": left_rail, "right_rail": right_rail,
                 "host": host, "host_hwnd": None, "xid": None, "proc": None,
                 "started": False, "mode": "", "cur_path": "", "tmux_sock": "",
@@ -3905,13 +3970,13 @@ export const BjzyTermState = async () => {
             except Exception:
                 pass
             self._term_light_job = None
-        bjob = getattr(self, "_term_breath_job", None)
+        bjob = getattr(self, "_term_matrix_job", None)
         if bjob:
             try:
                 self.after_cancel(bjob)
             except Exception:
                 pass
-            self._term_breath_job = None
+            self._term_matrix_job = None
         mjob = getattr(self, "_term_marker_job", None)
         if mjob:
             try:

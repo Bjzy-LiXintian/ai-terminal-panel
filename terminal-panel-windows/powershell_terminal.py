@@ -24,6 +24,7 @@ import sys
 import re
 import json
 import math
+import random
 import time
 import datetime
 import shutil
@@ -479,9 +480,8 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_light_states = [""] * 12
         self._ps_light_phase = False
         self._ps_light_job = None
-        self._ps_breath_phase = 0.0
-        self._ps_breath_last = time.time()
-        self._ps_breath_job = None
+        self._ps_matrix_last = 0.0
+        self._ps_matrix_job = None
         self._ps_bg = "auto"
         self._ps_font_mode = "auto"
         self._ps_font_size = 14
@@ -713,7 +713,7 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_apply_layout()
         self._ps_refresh_term_buttons()
         self._ps_light_schedule()
-        self._ps_breath_schedule(self._PS_BREATH_IDLE_MS)
+        self._ps_matrix_schedule(self._PS_MATRIX_IDLE_MS)
         self._ps_buffer_guard_schedule()
         self.after(300, lambda: self._ps_start(0))
         self._dir_sync_start()
@@ -1500,8 +1500,15 @@ class PowerShellTerminalApp(tk.Tk):
         edit_b.bind("<Button-1>", lambda e, i=idx: self._ps_pick_project_path(i))
         host = tk.Frame(cell, bg=CARD)
         host.grid(row=2, column=0, sticky="nsew")
+        matrix = tk.Canvas(cell, bg="#000000", highlightthickness=0, bd=0,
+                           takefocus=0)
+        matrix.bind("<Button-1>", lambda e, i=idx: self._ps_matrix_dismiss(i))
+        matrix.bind("<Configure>",
+                    lambda e, i=idx: self._ps_matrix_resize(i, e.width, e.height))
         t = {"cell": cell, "note_label": note, "path_label": path_lbl,
-             "light": light,
+             "light": light, "matrix": matrix,
+             "matrix_active": False, "matrix_dismissed": False,
+             "matrix_cols": None, "matrix_geom": None,
              "host_frame": host,
              "host_hwnd": None, "hwnd": None, "process": None,
              "orig_parent": None, "orig_style": None, "orig_exstyle": None,
@@ -1521,177 +1528,244 @@ class PowerShellTerminalApp(tk.Tk):
     _PS_LIGHT_OFF = "#4a5066"
     _PS_LIGHT_ORDER = ["", "ongoing", "done", "issue"]
     # 完成后外圈跑马灯绿色边框（track=底轨暗绿，run=绕圈亮绿）
-    # 完成后整个终端卡片/终端背景浅绿色呼吸（暗色 → 浅绿正弦呼吸）
-    _PS_BREATH_TARGET = "#7dffb0"
-    _PS_BREATH_MAX = 0.55
-    _PS_BREATH_PERIOD_S = 2.6
-    _PS_BREATH_MS = 50
-    _PS_BREATH_IDLE_MS = 120
+    # ── 完成后：黑客帝国数字代码雨（整窗黑底绿码翻动）──
+    _PS_MATRIX_MS = 50
+    _PS_MATRIX_IDLE_MS = 120
+    _PS_MATRIX_BG = "#000000"
+    _PS_MATRIX_HEAD = "#d9ffe4"
+    _PS_MATRIX_C1 = "#00ff66"
+    _PS_MATRIX_C2 = "#00c853"
+    _PS_MATRIX_C3 = "#0a6b2d"
+    _PS_MATRIX_GLYPHS = ("ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉ"
+                         "ﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789")
 
-    @staticmethod
-    def _ps_breath_mix(c1, c2, f):
+    def _ps_matrix_font(self):
+        if getattr(self, "_ps_matrix_font_obj", None) is not None:
+            return self._ps_matrix_font_obj
+        import tkinter.font as tkfont
         try:
-            a = str(c1).lstrip("#")
-            b = str(c2).lstrip("#")
-            if len(a) != 6 or len(b) != 6:
-                return c1
-            r1, g1, b1 = int(a[0:2], 16), int(a[2:4], 16), int(a[4:6], 16)
-            r2, g2, b2 = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
-            f = max(0.0, min(1.0, float(f)))
-            r = int(round(r1 + (r2 - r1) * f))
-            g = int(round(g1 + (g2 - g1) * f))
-            bl = int(round(b1 + (b2 - b1) * f))
-            return "#%02x%02x%02x" % (max(0, min(255, r)),
-                                      max(0, min(255, g)),
-                                      max(0, min(255, bl)))
+            fams = set(tkfont.families())
         except Exception:
-            return c1
-
-    def _ps_breath_schedule(self, delay=None):
+            fams = set()
+        fam = None
+        for cand in ("MS Gothic", "Microsoft YaHei UI", "Consolas", "Courier New"):
+            if cand in fams:
+                fam = cand
+                break
+        if fam is None:
+            try:
+                fam = tkfont.nametofont("TkFixedFont").actual("family")
+            except Exception:
+                fam = "TkFixedFont"
         try:
-            if getattr(self, "_ps_breath_job", None):
+            f = tkfont.Font(family=fam, size=10, weight="bold")
+        except Exception:
+            f = None
+        self._ps_matrix_font_obj = f
+        return f
+
+    def _ps_matrix_schedule(self, delay=None):
+        try:
+            if getattr(self, "_ps_matrix_job", None):
                 try:
-                    self.after_cancel(self._ps_breath_job)
+                    self.after_cancel(self._ps_matrix_job)
                 except Exception:
                     pass
-            self._ps_breath_job = self.after(
-                self._PS_BREATH_MS if delay is None else delay,
-                self._ps_breath_tick)
+            self._ps_matrix_job = self.after(
+                self._PS_MATRIX_MS if delay is None else delay,
+                self._ps_matrix_tick)
         except Exception:
-            self._ps_breath_job = None
+            self._ps_matrix_job = None
 
-    def _ps_breath_kick(self):
+    def _ps_matrix_kick(self):
         try:
-            if getattr(self, "_ps_breath_job", None):
+            if getattr(self, "_ps_matrix_job", None):
                 try:
-                    self.after_cancel(self._ps_breath_job)
+                    self.after_cancel(self._ps_matrix_job)
                 except Exception:
                     pass
-            self._ps_breath_job = self.after(0, self._ps_breath_tick)
+            self._ps_matrix_job = self.after(0, self._ps_matrix_tick)
         except Exception:
             pass
 
-    def _ps_breath_tick(self):
-        self._ps_breath_job = None
+    def _ps_matrix_init_cols(self, idx, w, h, t=None):
+        if t is None:
+            try:
+                t = self._ps_terminals[idx]
+            except Exception:
+                return
+        font = self._ps_matrix_font()
+        try:
+            cw = max(10, int(font.measure("0") * 1.55)) if font else 12
+            ch = max(13, int(font.metrics("linespace")) + 1) if font else 16
+        except Exception:
+            cw, ch = 12, 16
+        ncols = max(1, int(w // cw))
+        rows = max(2, int(h // ch) + 2)
+        glyphs = self._PS_MATRIX_GLYPHS
+        cols = []
+        for ci in range(ncols):
+            length = random.randint(8, 20)
+            cols.append({
+                "x": ci * cw + cw * 0.5,
+                "y": random.uniform(-rows * 0.9, rows * 0.8),
+                "speed": random.uniform(5.0, 14.0),
+                "length": length,
+                "chars": [random.choice(glyphs) for _ in range(length)],
+            })
+        t["matrix_cols"] = cols
+        t["matrix_geom"] = (w, h, cw, ch, font, rows)
+
+    def _ps_matrix_start(self, idx, t=None):
+        if t is None:
+            try:
+                t = self._ps_terminals[idx]
+            except Exception:
+                return False
+        c = (t or {}).get("matrix")
+        if c is None:
+            return False
+        try:
+            c.place(x=0, y=0, relwidth=1, relheight=1)
+            c.tk.call("raise", c._w)
+        except Exception:
+            return False
+        try:
+            c.update_idletasks()
+        except Exception:
+            pass
+        w = max(int(c.winfo_width()), int(t["cell"].winfo_width()))
+        h = max(int(c.winfo_height()), int(t["cell"].winfo_height()))
+        if w < 24 or h < 24:
+            return False
+        t["matrix_active"] = True
+        self._ps_matrix_init_cols(idx, w, h, t)
+        return True
+
+    def _ps_matrix_stop(self, idx, t=None):
+        if t is None:
+            try:
+                t = self._ps_terminals[idx]
+            except Exception:
+                return
+        if not t:
+            return
+        t["matrix_active"] = False
+        t["matrix_cols"] = None
+        t["matrix_geom"] = None
+        c = t.get("matrix")
+        if c is not None:
+            try:
+                c.delete("all")
+                c.place_forget()
+            except Exception:
+                pass
+
+    def _ps_matrix_dismiss(self, idx):
+        try:
+            t = self._ps_terminals[idx]
+        except Exception:
+            return
+        t["matrix_dismissed"] = True
+        self._ps_matrix_stop(idx, t)
+        try:
+            self._ps_activate(idx)
+        except Exception:
+            pass
+
+    def _ps_matrix_resize(self, idx, w, h):
+        try:
+            t = self._ps_terminals[idx]
+        except Exception:
+            return
+        if not t.get("matrix_active"):
+            return
+        geom = t.get("matrix_geom")
+        if geom and abs(geom[0] - w) <= 2 and abs(geom[1] - h) <= 2:
+            return
+        if w >= 24 and h >= 24:
+            self._ps_matrix_init_cols(idx, w, h, t)
+
+    def _ps_matrix_draw(self, idx, dt, t=None):
+        if t is None:
+            try:
+                t = self._ps_terminals[idx]
+            except Exception:
+                return
+        c = (t or {}).get("matrix")
+        cols = t.get("matrix_cols")
+        geom = t.get("matrix_geom")
+        if c is None or not cols or not geom:
+            return
+        w, h, cw, ch, font, rows = geom
+        glyphs = self._PS_MATRIX_GLYPHS
+        try:
+            c.delete("rain")
+            for col in cols:
+                col["y"] += col["speed"] * max(0.0, dt)
+                if col["y"] - col["length"] > rows:
+                    length = random.randint(8, 20)
+                    col["y"] = -random.uniform(0.0, 6.0)
+                    col["speed"] = random.uniform(5.0, 14.0)
+                    col["length"] = length
+                    col["chars"] = [random.choice(glyphs) for _ in range(length)]
+                chars = col["chars"]
+                length = col["length"]
+                for _ in range(max(1, length // 8)):
+                    chars[random.randrange(length)] = random.choice(glyphs)
+                if random.random() < 0.35:
+                    chars[0] = random.choice(glyphs)
+                head = col["y"]
+                x = col["x"]
+
+                def draw_seg(a, b, color):
+                    if a >= length:
+                        return
+                    b = min(b, length - 1)
+                    if b < a:
+                        return
+                    txt = "\n".join(chars[a:b + 1])
+                    y = (head - a) * ch
+                    c.create_text(x, y, text=txt, fill=color, font=font,
+                                  anchor="n", tags="rain")
+
+                draw_seg(0, 0, self._PS_MATRIX_HEAD)
+                draw_seg(1, 3, self._PS_MATRIX_C1)
+                draw_seg(4, 7, self._PS_MATRIX_C2)
+                draw_seg(8, length - 1, self._PS_MATRIX_C3)
+        except Exception:
+            pass
+
+    def _ps_matrix_tick(self):
+        self._ps_matrix_job = None
         active = False
         try:
+            now = time.time()
+            last = float(getattr(self, "_ps_matrix_last", now) or now)
+            dt = max(0.0, min(0.2, now - last))
+            self._ps_matrix_last = now
             terms = getattr(self, "_ps_terminals", None) or []
-            n = min(int(getattr(self, "_ps_count", 1)), len(terms))
             states = getattr(self, "_ps_light_states", []) or []
-            done = [i for i in range(n)
-                    if i < len(states) and states[i] == "done"]
-            active = bool(done)
-            if active:
-                now = time.time()
-                last = float(getattr(self, "_ps_breath_last", now) or now)
-                dt = max(0.0, min(0.2, now - last))
-                self._ps_breath_last = now
-                self._ps_breath_phase = (
-                    float(getattr(self, "_ps_breath_phase", 0.0))
-                    + dt / self._PS_BREATH_PERIOD_S) % 1.0
-                self._ps_breath_frame = int(getattr(self, "_ps_breath_frame", 0)) + 1
-                for i in done:
-                    self._ps_breath_draw(i, terms[i])
-            else:
-                self._ps_breath_last = time.time()
+            n = min(int(getattr(self, "_ps_count", 1)), len(terms))
+            for i, t in enumerate(terms):
+                st = states[i] if (i < n and i < len(states)) else ""
+                if st != "done":
+                    if t.get("matrix_dismissed"):
+                        t["matrix_dismissed"] = False
+                    if t.get("matrix_active"):
+                        self._ps_matrix_stop(i, t)
+                    continue
+                if t.get("matrix_dismissed"):
+                    continue
+                active = True
+                if not t.get("matrix_active"):
+                    if not self._ps_matrix_start(i, t):
+                        continue
+                self._ps_matrix_draw(i, dt, t)
         except Exception:
             pass
-        self._ps_breath_schedule(self._PS_BREATH_MS if active
-                                 else self._PS_BREATH_IDLE_MS)
-
-    def _ps_breath_collect(self, t):
-        wlist = []
-        def visit(w):
-            try:
-                keys = set(w.keys())
-            except Exception:
-                keys = set()
-            if ("background" in keys
-                    and not isinstance(w, (RoundedButton, SlimScrollbar))):
-                try:
-                    base = str(w.cget("background"))
-                except Exception:
-                    base = ""
-                if base:
-                    wlist.append([w, base, None])
-            try:
-                for ch in w.winfo_children():
-                    visit(ch)
-            except Exception:
-                pass
-        try:
-            visit(t["cell"])
-        except Exception:
-            pass
-        return wlist
-
-    def _ps_breath_restore(self, idx, t=None):
-        if t is None:
-            try:
-                t = self._ps_terminals[idx]
-            except Exception:
-                return
-        wlist = t.get("breath_widgets") or []
-        for rec in wlist:
-            try:
-                rec[0].configure(bg=rec[1])
-            except Exception:
-                pass
-        t["breath_widgets"] = None
-        if t.get("breath_pane_color") is not None:
-            try:
-                self._ps_set_background(idx)
-            except Exception:
-                pass
-        t["breath_pane_color"] = None
-
-    def _ps_breath_draw(self, idx, t=None):
-        """done（完成）状态：整个终端卡片/终端背景浅绿色呼吸。"""
-        if t is None:
-            try:
-                t = self._ps_terminals[idx]
-            except Exception:
-                return
-        try:
-            st = (self._ps_light_states[idx]
-                  if idx < len(self._ps_light_states) else "")
-            if st != "done":
-                self._ps_breath_restore(idx, t)
-                return
-            phase = float(getattr(self, "_ps_breath_phase", 0.0))
-            amp = self._PS_BREATH_MAX * 0.5 * (1.0 - math.cos(2.0 * math.pi * phase))
-            wlist = t.get("breath_widgets")
-            if not wlist:
-                wlist = self._ps_breath_collect(t)
-                t["breath_widgets"] = wlist
-            for rec in wlist:
-                col = self._ps_breath_mix(rec[1], self._PS_BREATH_TARGET, amp)
-                if col != rec[2]:
-                    try:
-                        rec[0].configure(bg=col)
-                    except Exception:
-                        try:
-                            rec[0].configure(background=col)
-                        except Exception:
-                            pass
-                    rec[2] = col
-            frame = int(getattr(self, "_ps_breath_frame", 0))
-            if t.get("breath_pane_color") is None or (frame % 2 == 0):
-                try:
-                    palette = self._app_themes.get(self._app_theme.get(), {}) or {}
-                except Exception:
-                    palette = {}
-                base_term = ("#000000" if t.get("agent") == "claude"
-                             else palette.get("CANVAS", CANVAS))
-                col = self._ps_breath_mix(base_term, self._PS_BREATH_TARGET, amp)
-                if col != t.get("breath_pane_color") and t.get("hwnd"):
-                    try:
-                        self._ps_set_background(idx, bg_override=col)
-                    except Exception:
-                        pass
-                    t["breath_pane_color"] = col
-        except Exception:
-            pass
+        self._ps_matrix_schedule(self._PS_MATRIX_MS if active
+                                 else self._PS_MATRIX_IDLE_MS)
 
     def _ps_light_cycle(self, idx, event=None):
         cur = self._ps_light_states[idx] if idx < len(self._ps_light_states) else ""
@@ -1744,10 +1818,11 @@ class PowerShellTerminalApp(tk.Tk):
             c.create_oval(4, 4, 14, 14, fill=color, outline=color)
         except Exception:
             pass
-        self._ps_breath_draw(idx, t)
         if (self._ps_light_states[idx]
                 if idx < len(self._ps_light_states) else "") == "done":
-            self._ps_breath_kick()
+            self._ps_matrix_kick()
+        else:
+            self._ps_matrix_stop(idx, t)
 
     def _ps_light_menu(self, idx, event):
         menu = tk.Menu(self, tearoff=0)
@@ -1885,6 +1960,7 @@ class PowerShellTerminalApp(tk.Tk):
 
     _PS_OPENCODE_PLUGIN = r'''import fs from "node:fs"
 const statePath = process.env.BJZY_TERM_STATE
+let activeSID = ""
 function writeState(s) {
   if (!statePath) return
   try {
@@ -1893,27 +1969,37 @@ function writeState(s) {
     fs.renameSync(tmp, statePath)
   } catch (e) {}
 }
+function mine(sid) {
+  return !activeSID || !sid || sid === activeSID
+}
 export const BjzyTermState = async () => {
   return {
     event: async ({ event }) => {
       try {
         const type = (event && event.type) || ""
         const props = (event && event.properties) || {}
+        if (!mine(props.sessionID)) return
         if (type === "session.idle") {
           writeState("done")
         } else if (type === "session.status") {
           const st = props.status && props.status.type
           if (st === "busy") writeState("working")
           else if (st === "idle") writeState("done")
-        } else if (type === "message.updated") {
-          const info = props.info || {}
-          if (info.role === "user") writeState("working")
         }
       } catch (e) {}
     },
-    "chat.message": async () => { writeState("working") },
-    "tool.execute.before": async () => { writeState("working") },
-    "tool.execute.after": async () => { writeState("working") },
+    "chat.message": async (input) => {
+      try {
+        if (input && input.sessionID) activeSID = input.sessionID
+      } catch (e) {}
+      writeState("working")
+    },
+    "tool.execute.before": async (input) => {
+      if (mine(input && input.sessionID)) writeState("working")
+    },
+    "tool.execute.after": async (input) => {
+      if (mine(input && input.sessionID)) writeState("working")
+    },
   }
 }
 '''
@@ -3178,17 +3264,13 @@ export const BjzyTermState = async () => {
         lum = 0.299 * r + 0.587 * g + 0.114 * b
         return "#f0f0f0" if lum < 140 else "#1a1a1a"
 
-    def _ps_set_background(self, idx=None, bg_override=None):
-        """把指定终端控制台背景/默认前景色设为当前配置（ColorTable[0]/[7]）。
-        bg_override 非空时临时覆盖背景（完成态呼吸动画用）。"""
+    def _ps_set_background(self, idx=None):
+        """把指定终端控制台背景/默认前景色设为当前配置（ColorTable[0]/[7]）。"""
         idx = self._ps_active if idx is None else idx
         t = self._ps_term(idx)
         if not t or not t["hwnd"]:
             return
-        if bg_override:
-            bg = bg_override
-            fg = self._ps_fg_for_bg(bg)
-        elif t.get("agent") == "claude":
+        if t.get("agent") == "claude":
             # 运行 claude 的终端固定纯黑底浅色字（亮色主题下 Claude Code TUI 可读性差）
             bg, fg = "#000000", "#f0f0f0"
         else:
@@ -4208,13 +4290,13 @@ export const BjzyTermState = async () => {
             except Exception:
                 pass
             self._ps_light_job = None
-        brjob = getattr(self, "_ps_breath_job", None)
+        brjob = getattr(self, "_ps_matrix_job", None)
         if brjob:
             try:
                 self.after_cancel(brjob)
             except Exception:
                 pass
-            self._ps_breath_job = None
+            self._ps_matrix_job = None
         bjob = getattr(self, "_ps_buffer_guard_job", None)
         if bjob:
             try:

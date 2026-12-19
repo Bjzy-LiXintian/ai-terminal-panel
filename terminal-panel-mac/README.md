@@ -12,7 +12,7 @@
 - 每终端：AI 工具按钮（Claude / CodeBuddy / Codex / OpenCode）+ `>_ 终端`
 - 每终端子项目路径：✎ 选择目录；双击路径 → 重启终端直达运行 `claude --permission-mode auto`
 - 每终端状态灯：左键循环 / 右键直选；claude / codebuddy / codex / opencode 自动同步（hooks / plugin）
-- 完成状态（绿灯 done）时整个终端卡片与终端背景浅绿色呼吸（约 2.6s 一个呼吸周期），更直观提示任务已完成
+- 完成状态（绿灯 done）时终端卡片整窗显示黑客帝国数字代码雨（黑底绿码多列下落翻动，点击关闭并聚焦终端），更直观提示任务已完成
 - 左右问答标记轨道（左=Claude 回复 / 右=我的提问，数据来自 Claude 会话 JSONL）：
   悬停预览，点击后在终端内发送 C-Home / PageDown 等按键定位该轮
 - 右键菜单「💬 常用语」：点击用括号粘贴写入终端输入框并回车发送；管理窗增删改/排序

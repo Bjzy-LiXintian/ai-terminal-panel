@@ -925,9 +925,9 @@ class TerminalApp(tk.Tk):
         self._term_light_states = [""] * 12
         self._term_light_phase = False
         self._term_light_job = None
-        self._term_border_phase = 0.0
-        self._term_border_last = time.time()
-        self._term_border_job = None
+        self._term_breath_phase = 0.0
+        self._term_breath_last = time.time()
+        self._term_breath_job = None
         self._term_quick_phrases = []
         self._term_click_poll_job = None
         self._term_x11_pressed = None
@@ -1159,7 +1159,7 @@ except Exception:
             pass
         self._term_watchdog_schedule()
         self._term_light_schedule()
-        self._term_border_schedule(self._TERM_BORDER_IDLE_MS)
+        self._term_breath_schedule(self._TERM_BREATH_IDLE_MS)
         self._term_marker_schedule()
         self._term_click_poll_schedule()
         self._dir_sync_start()
@@ -1777,40 +1777,59 @@ except Exception:
     _TERM_LIGHT_OFF = "#4a5066"
     _TERM_LIGHT_ORDER = ["", "ongoing", "done", "issue"]
     # 完成后外圈跑马灯绿色边框（track=底轨暗绿，run=绕圈亮绿）
-    _TERM_BORDER_TRACK = "#1c7a47"
-    _TERM_BORDER_RUN = "#8dffbf"
-    _TERM_BORDER_W = 4
-    _TERM_BORDER_MS = 16
-    _TERM_BORDER_IDLE_MS = 100
-    _TERM_BORDER_LAP_S = 3.2
+    # 完成后整个终端卡片/终端背景浅绿色呼吸（暗色 → 浅绿正弦呼吸）
+    _TERM_BREATH_TARGET = "#7dffb0"
+    _TERM_BREATH_MAX = 0.55
+    _TERM_BREATH_PERIOD_S = 2.6
+    _TERM_BREATH_MS = 50
+    _TERM_BREATH_IDLE_MS = 120
 
-    def _term_border_schedule(self, delay=None):
+    @staticmethod
+    def _term_breath_mix(c1, c2, f):
         try:
-            if getattr(self, "_term_border_job", None):
-                try:
-                    self.after_cancel(self._term_border_job)
-                except Exception:
-                    pass
-            self._term_border_job = self.after(
-                self._TERM_BORDER_MS if delay is None else delay,
-                self._term_border_tick)
+            a = str(c1).lstrip("#")
+            b = str(c2).lstrip("#")
+            if len(a) != 6 or len(b) != 6:
+                return c1
+            r1, g1, b1 = int(a[0:2], 16), int(a[2:4], 16), int(a[4:6], 16)
+            r2, g2, b2 = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
+            f = max(0.0, min(1.0, float(f)))
+            r = int(round(r1 + (r2 - r1) * f))
+            g = int(round(g1 + (g2 - g1) * f))
+            bl = int(round(b1 + (b2 - b1) * f))
+            return "#%02x%02x%02x" % (max(0, min(255, r)),
+                                      max(0, min(255, g)),
+                                      max(0, min(255, bl)))
         except Exception:
-            self._term_border_job = None
+            return c1
 
-    def _term_border_kick(self):
-        """状态切到 done 时立即唤醒动画循环，避免等待空闲轮询间隔。"""
+    def _term_breath_schedule(self, delay=None):
         try:
-            if getattr(self, "_term_border_job", None):
+            if getattr(self, "_term_breath_job", None):
                 try:
-                    self.after_cancel(self._term_border_job)
+                    self.after_cancel(self._term_breath_job)
                 except Exception:
                     pass
-            self._term_border_job = self.after(0, self._term_border_tick)
+            self._term_breath_job = self.after(
+                self._TERM_BREATH_MS if delay is None else delay,
+                self._term_breath_tick)
+        except Exception:
+            self._term_breath_job = None
+
+    def _term_breath_kick(self):
+        """状态切到 done 时立即唤醒呼吸动画循环，避免等待空闲轮询间隔。"""
+        try:
+            if getattr(self, "_term_breath_job", None):
+                try:
+                    self.after_cancel(self._term_breath_job)
+                except Exception:
+                    pass
+            self._term_breath_job = self.after(0, self._term_breath_tick)
         except Exception:
             pass
 
-    def _term_border_tick(self):
-        self._term_border_job = None
+    def _term_breath_tick(self):
+        self._term_breath_job = None
         active = False
         try:
             cards = getattr(self, "_term_cards", None) or []
@@ -1821,107 +1840,132 @@ except Exception:
             active = bool(done)
             if active:
                 now = time.time()
-                last = float(getattr(self, "_term_border_last", now) or now)
-                dt = max(0.0, min(0.1, now - last))
-                self._term_border_last = now
-                self._term_border_phase = (
-                    float(getattr(self, "_term_border_phase", 0.0))
-                    + dt / self._TERM_BORDER_LAP_S) % 1.0
+                last = float(getattr(self, "_term_breath_last", now) or now)
+                dt = max(0.0, min(0.2, now - last))
+                self._term_breath_last = now
+                self._term_breath_phase = (
+                    float(getattr(self, "_term_breath_phase", 0.0))
+                    + dt / self._TERM_BREATH_PERIOD_S) % 1.0
+                self._term_breath_frame = int(getattr(self, "_term_breath_frame", 0)) + 1
                 for i in done:
-                    self._term_border_draw(i)
+                    self._term_breath_draw(i)
             else:
-                self._term_border_last = time.time()
+                self._term_breath_last = time.time()
         except Exception:
             pass
-        self._term_border_schedule(self._TERM_BORDER_MS if active
-                                 else self._TERM_BORDER_IDLE_MS)
+        self._term_breath_schedule(self._TERM_BREATH_MS if active
+                                   else self._TERM_BREATH_IDLE_MS)
 
-    def _term_border_draw(self, idx):
-        """done（完成）状态：终端外圈绿色底轨 + 顺时针绕圈跑的亮绿线段。"""
+    def _term_breath_collect(self, t):
+        wlist = []
+        def visit(w):
+            try:
+                keys = set(w.keys())
+            except Exception:
+                keys = set()
+            if ("background" in keys
+                    and not isinstance(w, (RoundedButton, SlimScrollbar))):
+                try:
+                    base = str(w.cget("background"))
+                except Exception:
+                    base = ""
+                if base:
+                    wlist.append([w, base, None])
+            try:
+                for ch in w.winfo_children():
+                    visit(ch)
+            except Exception:
+                pass
+        try:
+            visit(t["card"])
+        except Exception:
+            pass
+        return wlist
+
+    def _term_pane_bg(self, idx, color):
+        """经 tmux window-style 改变内嵌终端整块背景（None=恢复默认）。"""
+        cards = getattr(self, "_term_cards", None) or []
+        if idx < 0 or idx >= len(cards):
+            return
+        sock = cards[idx].get("tmux_sock") or ""
+        if not sock:
+            return
+        tmux = shutil.which("tmux")
+        if not tmux:
+            return
+        try:
+            args = [tmux, "-L", sock]
+            if color is None:
+                args += ["set-option", "-w", "-u", "window-style", ";",
+                         "set-option", "-w", "-u", "window-active-style"]
+            else:
+                args += ["set-option", "-w", "window-style", "bg=" + color, ";",
+                         "set-option", "-w", "window-active-style", "bg=" + color]
+            subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except Exception:
+            pass
+
+    def _term_breath_restore(self, idx):
         cards = getattr(self, "_term_cards", None) or []
         if idx < 0 or idx >= len(cards):
             return
         t = cards[idx]
-        c = t.get("border")
-        if c is None:
+        wlist = t.get("breath_widgets") or []
+        for rec in wlist:
+            try:
+                rec[0].configure(bg=rec[1])
+            except Exception:
+                pass
+        t["breath_widgets"] = None
+        if t.get("breath_pane_color") is not None:
+            try:
+                self._term_pane_bg(idx, None)
+            except Exception:
+                pass
+        t["breath_pane_color"] = None
+
+    def _term_breath_draw(self, idx):
+        """done（完成）状态：整个终端卡片/终端背景浅绿色呼吸。"""
+        cards = getattr(self, "_term_cards", None) or []
+        if idx < 0 or idx >= len(cards):
             return
+        t = cards[idx]
         try:
             st = (self._term_light_states[idx]
                   if idx < len(self._term_light_states) else "")
             if st != "done":
-                if c.find_all():
-                    c.delete("all")
-                t["border_dims"] = None
+                self._term_breath_restore(idx)
                 return
-            try:
-                c.configure(bg=CARD)
-            except Exception:
-                pass
-            w = int(c.winfo_width())
-            h = int(c.winfo_height())
-            if w < 24 or h < 24:
-                return
-            dims = (w, h)
-            if (t.get("border_dims") != dims
-                    or not c.find_withtag("term_border_track")):
-                c.delete("all")
-                c.create_rectangle(2, 2, w - 2, h - 2,
-                                   outline=self._TERM_BORDER_TRACK,
-                                   width=self._TERM_BORDER_W,
-                                   tags=("term_border_track",))
-                for _k in range(2):
-                    c.create_line(0, 0, 0, 0,
-                                  fill=self._TERM_BORDER_RUN,
-                                  width=self._TERM_BORDER_W,
-                                  capstyle=tk.ROUND, joinstyle=tk.ROUND,
-                                  tags=("term_border_run",))
-                t["border_dims"] = dims
-            x0 = y0 = 2
-            x1, y1 = w - 2, h - 2
-            rw, rh = x1 - x0, y1 - y0
-            perim = 2.0 * (rw + rh)
-            if perim <= 0:
-                return
-            seg = max(36.0, min(perim * 0.22, 150.0))
-            head = (float(getattr(self, "_term_border_phase", 0.0)) % 1.0) * perim
-            start = head - seg
-            steps = 24
-
-            def pt(s):
-                s %= perim
-                if s < rw:
-                    return x0 + s, y0
-                if s < rw + rh:
-                    return x1, y0 + (s - rw)
-                if s < 2 * rw + rh:
-                    return x1 - (s - rw - rh), y1
-                return x0, y1 - (s - 2 * rw - rh)
-
-            lines, cur, prev = [], [], None
-            for k in range(steps + 1):
-                raw = start + seg * k / steps
-                sm = raw % perim
-                if prev is not None and sm < prev - 1e-6:
-                    if len(cur) >= 4:
-                        lines.append(cur)
-                    cur = []
-                cur.extend(pt(sm))
-                prev = sm
-            if len(cur) >= 4:
-                lines.append(cur)
-            run_ids = list(c.find_withtag("term_border_run"))
-            for k, item in enumerate(run_ids):
-                if k < len(lines) and len(lines[k]) >= 4:
+            phase = float(getattr(self, "_term_breath_phase", 0.0))
+            amp = self._TERM_BREATH_MAX * 0.5 * (1.0 - math.cos(2.0 * math.pi * phase))
+            wlist = t.get("breath_widgets")
+            if not wlist:
+                wlist = self._term_breath_collect(t)
+                t["breath_widgets"] = wlist
+            for rec in wlist:
+                col = self._term_breath_mix(rec[1], self._TERM_BREATH_TARGET, amp)
+                if col != rec[2]:
                     try:
-                        c.itemconfigure(item, state="normal")
+                        rec[0].configure(bg=col)
                     except Exception:
-                        pass
-                    c.coords(item, *lines[k])
-                else:
-                    try:
-                        c.itemconfigure(item, state="hidden")
-                    except Exception:
-                        pass
+                        try:
+                            rec[0].configure(background=col)
+                        except Exception:
+                            pass
+                    rec[2] = col
+            frame = int(getattr(self, "_term_breath_frame", 0))
+            if t.get("breath_pane_color") is None or (frame % 2 == 0):
+                try:
+                    palette = self._app_themes.get(self._app_theme.get(), {}) or {}
+                except Exception:
+                    palette = {}
+                base_term = ("#000000" if t.get("mode") == "claude"
+                             else palette.get("CANVAS", CANVAS))
+                col = self._term_breath_mix(base_term, self._TERM_BREATH_TARGET, amp)
+                if col != t.get("breath_pane_color"):
+                    self._term_pane_bg(idx, col)
+                    t["breath_pane_color"] = col
         except Exception:
             pass
 
@@ -1968,10 +2012,10 @@ except Exception:
             c.create_oval(4, 4, 14, 14, fill=color, outline=color)
         except Exception:
             pass
-        self._term_border_draw(idx)
+        self._term_breath_draw(idx)
         if (self._term_light_states[idx]
                 if idx < len(self._term_light_states) else "") == "done":
-            self._term_border_kick()
+            self._term_breath_kick()
 
     def _term_light_menu(self, idx, event):
         menu = tk.Menu(self, tearoff=0)
@@ -2073,8 +2117,110 @@ except Exception:
             print("[term] 生成 claude 状态 hook 设置失败:", e)
             return None
 
+    def _term_ensure_hook_script(self):
+        import tempfile
+        try:
+            py = self._term_hook_python()
+            if not py:
+                return None, None
+            d = os.path.join(tempfile.gettempdir(), "bjzy_term_hooks")
+            os.makedirs(d, exist_ok=True)
+            script = os.path.join(d, "bjzy_term_state.py")
+            old = ""
+            try:
+                if os.path.isfile(script):
+                    with open(script, "r", encoding="utf-8") as f:
+                        old = f.read()
+            except Exception:
+                old = ""
+            if old != self._TERM_HOOK_SCRIPT:
+                with open(script, "w", encoding="utf-8") as f:
+                    f.write(self._TERM_HOOK_SCRIPT)
+            return py, script
+        except Exception:
+            return None, None
+
+    def _term_codex_hook_args(self):
+        """Codex CLI 的 -c hooks={...} 参数：工作/完成/退出写入同一状态文件。"""
+        import json
+        try:
+            py, script = self._term_ensure_hook_script()
+            if not py or not script:
+                return []
+            cmd = '"{}" "{}"'.format(py, script)
+            event_map = [("SessionStart", "session"),
+                         ("UserPromptSubmit", "working"),
+                         ("PreToolUse", "working"),
+                         ("PostToolUse", "working"),
+                         ("Stop", "done"),
+                         ("SessionEnd", "idle")]
+            parts = []
+            for ev, arg in event_map:
+                c = f"{cmd} {arg}"
+                parts.append(f'{ev}=[{{hooks=[{{type="command",command={json.dumps(c)}}}]}}]')
+            return ["-c", "hooks={" + ",".join(parts) + "}"]
+        except Exception as e:
+            print("[term] 生成 codex hooks 参数失败:", e)
+            return []
+
+    _TERM_OPENCODE_PLUGIN = r'''import fs from "node:fs"
+const statePath = process.env.BJZY_TERM_STATE
+function writeState(s) {
+  if (!statePath) return
+  try {
+    const tmp = statePath + ".tmp"
+    fs.writeFileSync(tmp, s)
+    fs.renameSync(tmp, statePath)
+  } catch (e) {}
+}
+export const BjzyTermState = async () => {
+  return {
+    event: async ({ event }) => {
+      try {
+        const type = (event && event.type) || ""
+        const props = (event && event.properties) || {}
+        if (type === "session.idle") {
+          writeState("done")
+        } else if (type === "session.status") {
+          const st = props.status && props.status.type
+          if (st === "busy") writeState("working")
+          else if (st === "idle") writeState("done")
+        } else if (type === "message.updated") {
+          const info = props.info || {}
+          if (info.role === "user") writeState("working")
+        }
+      } catch (e) {}
+    },
+    "chat.message": async () => { writeState("working") },
+    "tool.execute.before": async () => { writeState("working") },
+    "tool.execute.after": async () => { writeState("working") },
+  }
+}
+'''
+
+    def _term_opencode_plugin_path(self):
+        import tempfile
+        try:
+            d = os.path.join(tempfile.gettempdir(), "bjzy_term_hooks")
+            os.makedirs(d, exist_ok=True)
+            p = os.path.join(d, "bjzy_opencode_state.mjs")
+            old = ""
+            try:
+                if os.path.isfile(p):
+                    with open(p, "r", encoding="utf-8") as f:
+                        old = f.read()
+            except Exception:
+                old = ""
+            if old != self._TERM_OPENCODE_PLUGIN:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(self._TERM_OPENCODE_PLUGIN)
+            return p
+        except Exception as e:
+            print("[term] 生成 opencode 状态插件失败:", e)
+            return None
+
     def _term_poll_hook_state(self, idx):
-        """轮询本终端状态文件（claude hooks 写入）→ 自动更新状态灯。"""
+        """轮询本终端状态文件（AI hooks/plugin 写入）→ 自动更新状态灯。"""
         t = self._term_cards[idx] if idx < len(self._term_cards) else None
         if not t:
             return
@@ -2104,7 +2250,8 @@ except Exception:
         label = {"ongoing": "进行中（绿红闪烁）", "done": "完成（绿）",
                  "issue": "问题（红）", "": "无状态"}.get(mapped, mapped)
         if st in ("working", "done", "blocked", "idle"):
-            self._term_set_status(f"🟢🔴 终端 {idx + 1} claude：{label}")
+            who = t.get("mode") or "AI"
+            self._term_set_status(f"🟢🔴 终端 {idx + 1} {who}：{label}")
 
     def _term_agent_icon(self, kind, size=20):
         """缓存并返回 AI 工具图标 PhotoImage（PIL 生成，透明底）。"""
@@ -2149,11 +2296,6 @@ except Exception:
                         highlightbackground=ENTRY, highlightthickness=1)
         card.columnconfigure(0, weight=1)
         card.rowconfigure(1, weight=1)
-        # 完成后沿卡片外圈跑的绿色边框动画画布（最先创建 → 位于其他子控件下层，不挡点击）
-        border = tk.Canvas(card, bg=CARD, highlightthickness=0, bd=0, takefocus=0)
-        border.place(x=1, y=1, relwidth=1, width=-2, relheight=1, height=-2)
-        border.bind("<Configure>", lambda e, i=idx: self._term_border_draw(i))
-
         hdr = tk.Frame(card, bg=CARD)
         hdr.grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 2))
         # 状态灯（圆灯）：左键循环 无→进行中(绿红闪)→完成(绿)→问题(红)；右键直接选
@@ -2199,7 +2341,7 @@ except Exception:
 
         # 左右标记轨道（左=Claude 回复 / 右=我的提问）+ 内嵌 xterm 宿主 Frame
         body = tk.Frame(card, bg=CARD)
-        body.grid(row=1, column=0, sticky="nsew", padx=4, pady=(0, 6))
+        body.grid(row=1, column=0, sticky="nsew", padx=2, pady=(0, 6))
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=0)
         body.columnconfigure(1, weight=1)
@@ -2225,7 +2367,7 @@ except Exception:
             _rail.bind("<Button-3>",
                        lambda e, i=idx: self._term_context_menu(i, e))
         return {"card": card, "name_label": name_lbl, "path_label": path_lbl,
-                "light": light, "border": border,
+                "light": light,
                 "left_rail": left_rail, "right_rail": right_rail,
                 "host": host, "host_hwnd": None, "xid": None, "proc": None,
                 "started": False, "mode": "", "cur_path": "", "tmux_sock": "",
@@ -3492,16 +3634,32 @@ except Exception:
                  "codebuddy" if with_codebuddy else (with_agent or ""))
         if agent not in ("", "claude", "codebuddy", "codex", "opencode"):
             agent = ""
-        if agent == "claude":
-            # 为本次 claude 会话附加临时 --settings（仅本会话生效，不改用户全局配置）
-            # 其中的 hooks 把 claude 工作/完成/阻塞事件写入 BJZY_TERM_STATE 状态文件
+        hset = None
+        if agent in ("claude", "codebuddy"):
+            # 为本次会话附加临时 --settings（仅本会话生效，不改用户全局配置）
+            # 其中的 hooks 把 AI 工作/完成/阻塞事件写入 BJZY_TERM_STATE 状态文件
             hset = self._term_hook_settings_path(idx)
+        if agent == "claude":
             claude_cmd = ("claude"
                           + (f" --settings {shlex.quote(hset)}" if hset else "")
                           + " --permission-mode auto")
             inner = (f"cd {q} || exec bash; "
                      f"if command -v claude >/dev/null 2>&1; then exec {claude_cmd}; "
                      "else echo '[终端] 未找到 claude 命令，已进入项目目录，可手动运行 claude'; "
+                     "exec bash; fi")
+        elif agent == "codebuddy":
+            cb_cmd = "codebuddy" + (f" --settings {shlex.quote(hset)}" if hset else "")
+            inner = (f"cd {q} || exec bash; "
+                     f"if command -v codebuddy >/dev/null 2>&1; then exec {cb_cmd}; "
+                     "else echo '[终端] 未找到 codebuddy 命令，已进入项目目录，可手动运行 codebuddy'; "
+                     "exec bash; fi")
+        elif agent == "codex":
+            cx_args = self._term_codex_hook_args()
+            cx_cmd = "codex" + ((" " + " ".join(shlex.quote(a) for a in cx_args))
+                                if cx_args else "")
+            inner = (f"cd {q} || exec bash; "
+                     f"if command -v codex >/dev/null 2>&1; then exec {cx_cmd}; "
+                     "else echo '[终端] 未找到 codex 命令，已进入项目目录，可手动运行 codex'; "
                      "exec bash; fi")
         elif agent:
             inner = (f"cd {q} || exec bash; "
@@ -3584,6 +3742,24 @@ except Exception:
             pass
         t["claude_started_ts"] = time.time() if agent == "claude" else 0.0
         env["BJZY_TERM_STATE"] = sf
+        if agent == "opencode":
+            pp = self._term_opencode_plugin_path()
+            if pp:
+                raw = env.get("OPENCODE_CONFIG_CONTENT", "")
+                try:
+                    cfg = json.loads(raw) if raw.strip() else {}
+                except Exception:
+                    cfg = {}
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                plugins = cfg.get("plugin")
+                if not isinstance(plugins, list):
+                    plugins = []
+                spec = "file://" + pp
+                if spec not in plugins:
+                    plugins.append(spec)
+                cfg["plugin"] = plugins
+                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg, ensure_ascii=False)
         try:
             proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL,
@@ -3611,8 +3787,8 @@ except Exception:
                 self._term_rail_draw(idx, _side)
             except Exception:
                 pass
-        if agent == "claude":
-            # 运行 claude = 项目进行中：自动点亮绿灯+红灯闪烁
+        if agent:
+            # 运行任意 AI 工具 = 进行中：自动点亮绿灯+红灯闪烁
             if idx >= len(self._term_light_states):
                 self._term_light_states.extend([""] * (idx + 1 - len(self._term_light_states)))
             self._term_light_states[idx] = "ongoing"
@@ -3729,13 +3905,13 @@ except Exception:
             except Exception:
                 pass
             self._term_light_job = None
-        bjob = getattr(self, "_term_border_job", None)
+        bjob = getattr(self, "_term_breath_job", None)
         if bjob:
             try:
                 self.after_cancel(bjob)
             except Exception:
                 pass
-            self._term_border_job = None
+            self._term_breath_job = None
         mjob = getattr(self, "_term_marker_job", None)
         if mjob:
             try:

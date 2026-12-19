@@ -10,8 +10,8 @@
 - 每终端：AI 工具按钮（Claude / CodeBuddy / Codex / OpenCode）+ `>_ 终端`
 - 每终端子项目路径：✎ 选择目录；双击路径 → 在该终端直达运行 `claude --permission-mode auto`
   （⚙ 设置可选「双击路径用 Windows Terminal 运行 Claude」）
-- 每终端状态灯：左键循环 无→进行中(绿红闪)→完成(绿)→问题(红)，右键直选；
-- 完成状态（绿灯 done）时终端卡片外圈显示绿色跑马灯边框（亮绿线段以约 60fps 顺时针绕圈跑（约 3.2s 一圈）），更直观提示任务已完成
+- 每终端状态灯：左键循环 无→进行中(绿红闪)→完成(绿)→问题(红)，右键直选；claude / codebuddy / codex / opencode 自动同步（hooks / plugin）
+- 完成状态（绿灯 done）时整个终端卡片与终端背景浅绿色呼吸（约 2.6s 一个呼吸周期），更直观提示任务已完成
   通过 Claude Code hooks 自动同步（不改全局 settings）
 - 每终端备注、自定义名称、常用文本片段库（`ps_snippets/终端N/*.txt`，悬停浮层双击粘贴）
 - 背景色预设/跟随主题、字号自动/固定、目标列数、字体设置

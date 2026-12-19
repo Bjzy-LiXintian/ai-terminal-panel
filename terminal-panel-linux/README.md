@@ -9,8 +9,8 @@
 - xterm 里用独立 tmux socket 包一层：支持标记跳转与括号粘贴发送
 - 每终端：AI 工具按钮（Claude / CodeBuddy / Codex / OpenCode）+ `>_ 终端`
 - 每终端子项目路径：✎ 选择目录；双击路径 → 重启终端直达运行 `claude --permission-mode auto`
-- 每终端状态灯：左键循环 / 右键直选；通过 Claude Code hooks 自动同步
-- 完成状态（绿灯 done）时终端卡片外圈显示绿色跑马灯边框（亮绿线段以约 60fps 顺时针绕圈跑（约 3.2s 一圈）），更直观提示任务已完成
+- 每终端状态灯：左键循环 / 右键直选；claude / codebuddy / codex / opencode 自动同步（hooks / plugin）
+- 完成状态（绿灯 done）时整个终端卡片与终端背景浅绿色呼吸（约 2.6s 一个呼吸周期），更直观提示任务已完成
 - 左右问答标记轨道（左=Claude 回复 / 右=我的提问，数据来自 Claude 会话 JSONL）：
   悬停预览，点击经 tmux 在当前终端里定位该轮
 - 右键菜单「💬 常用语」：点击经 tmux 括号粘贴到终端输入框并回车发送；管理窗增删改/排序

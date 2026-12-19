@@ -479,9 +479,9 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_light_states = [""] * 12
         self._ps_light_phase = False
         self._ps_light_job = None
-        self._ps_border_phase = 0.0
-        self._ps_border_last = time.time()
-        self._ps_border_job = None
+        self._ps_breath_phase = 0.0
+        self._ps_breath_last = time.time()
+        self._ps_breath_job = None
         self._ps_bg = "auto"
         self._ps_font_mode = "auto"
         self._ps_font_size = 14
@@ -713,7 +713,7 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_apply_layout()
         self._ps_refresh_term_buttons()
         self._ps_light_schedule()
-        self._ps_border_schedule(self._PS_BORDER_IDLE_MS)
+        self._ps_breath_schedule(self._PS_BREATH_IDLE_MS)
         self._ps_buffer_guard_schedule()
         self.after(300, lambda: self._ps_start(0))
         self._dir_sync_start()
@@ -1459,12 +1459,8 @@ class PowerShellTerminalApp(tk.Tk):
         cell = tk.Frame(self._ps_hosts_container, bg=CARD)
         cell.rowconfigure(2, weight=1)
         cell.columnconfigure(0, weight=1)
-        # 完成后沿终端外圈跑的绿色边框动画画布（最先创建 → 位于其他子控件下层，不挡点击）
-        border = tk.Canvas(cell, bg=CARD, highlightthickness=0, bd=0, takefocus=0)
-        border.place(x=1, y=1, relwidth=1, width=-2, relheight=1, height=-2)
-        border.bind("<Configure>", lambda e, i=idx: self._ps_border_draw(i))
         hdr = tk.Frame(cell, bg=CARD)
-        hdr.grid(row=0, column=0, sticky="ew", padx=6, pady=(4, 1))
+        hdr.grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 1))
         # 状态灯（圆灯）：左键循环 无→进行中(绿红闪)→完成(绿)→问题(红)；右键直接选
         light = tk.Canvas(hdr, width=18, height=18, bg=CARD,
                           highlightthickness=0, cursor="hand2")
@@ -1503,9 +1499,9 @@ class PowerShellTerminalApp(tk.Tk):
         edit_b.pack(side=tk.RIGHT, padx=(4, 0))
         edit_b.bind("<Button-1>", lambda e, i=idx: self._ps_pick_project_path(i))
         host = tk.Frame(cell, bg=CARD)
-        host.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        host.grid(row=2, column=0, sticky="nsew")
         t = {"cell": cell, "note_label": note, "path_label": path_lbl,
-             "light": light, "border": border,
+             "light": light,
              "host_frame": host,
              "host_hwnd": None, "hwnd": None, "process": None,
              "orig_parent": None, "orig_style": None, "orig_exstyle": None,
@@ -1525,40 +1521,58 @@ class PowerShellTerminalApp(tk.Tk):
     _PS_LIGHT_OFF = "#4a5066"
     _PS_LIGHT_ORDER = ["", "ongoing", "done", "issue"]
     # 完成后外圈跑马灯绿色边框（track=底轨暗绿，run=绕圈亮绿）
-    _PS_BORDER_TRACK = "#1c7a47"
-    _PS_BORDER_RUN = "#8dffbf"
-    _PS_BORDER_W = 4
-    _PS_BORDER_MS = 16
-    _PS_BORDER_IDLE_MS = 100
-    _PS_BORDER_LAP_S = 3.2
+    # 完成后整个终端卡片/终端背景浅绿色呼吸（暗色 → 浅绿正弦呼吸）
+    _PS_BREATH_TARGET = "#7dffb0"
+    _PS_BREATH_MAX = 0.55
+    _PS_BREATH_PERIOD_S = 2.6
+    _PS_BREATH_MS = 50
+    _PS_BREATH_IDLE_MS = 120
 
-    def _ps_border_schedule(self, delay=None):
+    @staticmethod
+    def _ps_breath_mix(c1, c2, f):
         try:
-            if getattr(self, "_ps_border_job", None):
-                try:
-                    self.after_cancel(self._ps_border_job)
-                except Exception:
-                    pass
-            self._ps_border_job = self.after(
-                self._PS_BORDER_MS if delay is None else delay,
-                self._ps_border_tick)
+            a = str(c1).lstrip("#")
+            b = str(c2).lstrip("#")
+            if len(a) != 6 or len(b) != 6:
+                return c1
+            r1, g1, b1 = int(a[0:2], 16), int(a[2:4], 16), int(a[4:6], 16)
+            r2, g2, b2 = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
+            f = max(0.0, min(1.0, float(f)))
+            r = int(round(r1 + (r2 - r1) * f))
+            g = int(round(g1 + (g2 - g1) * f))
+            bl = int(round(b1 + (b2 - b1) * f))
+            return "#%02x%02x%02x" % (max(0, min(255, r)),
+                                      max(0, min(255, g)),
+                                      max(0, min(255, bl)))
         except Exception:
-            self._ps_border_job = None
+            return c1
 
-    def _ps_border_kick(self):
-        """状态切到 done 时立即唤醒动画循环，避免等待空闲轮询间隔。"""
+    def _ps_breath_schedule(self, delay=None):
         try:
-            if getattr(self, "_ps_border_job", None):
+            if getattr(self, "_ps_breath_job", None):
                 try:
-                    self.after_cancel(self._ps_border_job)
+                    self.after_cancel(self._ps_breath_job)
                 except Exception:
                     pass
-            self._ps_border_job = self.after(0, self._ps_border_tick)
+            self._ps_breath_job = self.after(
+                self._PS_BREATH_MS if delay is None else delay,
+                self._ps_breath_tick)
+        except Exception:
+            self._ps_breath_job = None
+
+    def _ps_breath_kick(self):
+        try:
+            if getattr(self, "_ps_breath_job", None):
+                try:
+                    self.after_cancel(self._ps_breath_job)
+                except Exception:
+                    pass
+            self._ps_breath_job = self.after(0, self._ps_breath_tick)
         except Exception:
             pass
 
-    def _ps_border_tick(self):
-        self._ps_border_job = None
+    def _ps_breath_tick(self):
+        self._ps_breath_job = None
         active = False
         try:
             terms = getattr(self, "_ps_terminals", None) or []
@@ -1569,108 +1583,113 @@ class PowerShellTerminalApp(tk.Tk):
             active = bool(done)
             if active:
                 now = time.time()
-                last = float(getattr(self, "_ps_border_last", now) or now)
-                dt = max(0.0, min(0.1, now - last))
-                self._ps_border_last = now
-                self._ps_border_phase = (
-                    float(getattr(self, "_ps_border_phase", 0.0))
-                    + dt / self._PS_BORDER_LAP_S) % 1.0
+                last = float(getattr(self, "_ps_breath_last", now) or now)
+                dt = max(0.0, min(0.2, now - last))
+                self._ps_breath_last = now
+                self._ps_breath_phase = (
+                    float(getattr(self, "_ps_breath_phase", 0.0))
+                    + dt / self._PS_BREATH_PERIOD_S) % 1.0
+                self._ps_breath_frame = int(getattr(self, "_ps_breath_frame", 0)) + 1
                 for i in done:
-                    self._ps_border_draw(i, terms[i])
+                    self._ps_breath_draw(i, terms[i])
             else:
-                self._ps_border_last = time.time()
+                self._ps_breath_last = time.time()
         except Exception:
             pass
-        self._ps_border_schedule(self._PS_BORDER_MS if active
-                                 else self._PS_BORDER_IDLE_MS)
+        self._ps_breath_schedule(self._PS_BREATH_MS if active
+                                 else self._PS_BREATH_IDLE_MS)
 
-    def _ps_border_draw(self, idx, t=None):
-        """done（完成）状态：终端外圈绿色底轨 + 顺时针绕圈跑的亮绿线段。"""
+    def _ps_breath_collect(self, t):
+        wlist = []
+        def visit(w):
+            try:
+                keys = set(w.keys())
+            except Exception:
+                keys = set()
+            if ("background" in keys
+                    and not isinstance(w, (RoundedButton, SlimScrollbar))):
+                try:
+                    base = str(w.cget("background"))
+                except Exception:
+                    base = ""
+                if base:
+                    wlist.append([w, base, None])
+            try:
+                for ch in w.winfo_children():
+                    visit(ch)
+            except Exception:
+                pass
+        try:
+            visit(t["cell"])
+        except Exception:
+            pass
+        return wlist
+
+    def _ps_breath_restore(self, idx, t=None):
         if t is None:
-            terms = getattr(self, "_ps_terminals", None) or []
-            if idx < 0 or idx >= len(terms):
+            try:
+                t = self._ps_terminals[idx]
+            except Exception:
                 return
-            t = terms[idx]
-        c = t.get("border")
-        if c is None:
-            return
+        wlist = t.get("breath_widgets") or []
+        for rec in wlist:
+            try:
+                rec[0].configure(bg=rec[1])
+            except Exception:
+                pass
+        t["breath_widgets"] = None
+        if t.get("breath_pane_color") is not None:
+            try:
+                self._ps_set_background(idx)
+            except Exception:
+                pass
+        t["breath_pane_color"] = None
+
+    def _ps_breath_draw(self, idx, t=None):
+        """done（完成）状态：整个终端卡片/终端背景浅绿色呼吸。"""
+        if t is None:
+            try:
+                t = self._ps_terminals[idx]
+            except Exception:
+                return
         try:
             st = (self._ps_light_states[idx]
                   if idx < len(self._ps_light_states) else "")
             if st != "done":
-                if c.find_all():
-                    c.delete("all")
-                t["border_dims"] = None
+                self._ps_breath_restore(idx, t)
                 return
-            try:
-                c.configure(bg=CARD)
-            except Exception:
-                pass
-            w = int(c.winfo_width())
-            h = int(c.winfo_height())
-            if w < 24 or h < 24:
-                return
-            dims = (w, h)
-            if (t.get("border_dims") != dims
-                    or not c.find_withtag("term_border_track")):
-                c.delete("all")
-                c.create_rectangle(2, 2, w - 2, h - 2,
-                                   outline=self._PS_BORDER_TRACK,
-                                   width=self._PS_BORDER_W,
-                                   tags=("term_border_track",))
-                for _k in range(2):
-                    c.create_line(0, 0, 0, 0,
-                                  fill=self._PS_BORDER_RUN,
-                                  width=self._PS_BORDER_W,
-                                  capstyle=tk.ROUND, joinstyle=tk.ROUND,
-                                  tags=("term_border_run",))
-                t["border_dims"] = dims
-            x0 = y0 = 2
-            x1, y1 = w - 2, h - 2
-            rw, rh = x1 - x0, y1 - y0
-            perim = 2.0 * (rw + rh)
-            if perim <= 0:
-                return
-            seg = max(36.0, min(perim * 0.22, 150.0))
-            head = (float(getattr(self, "_ps_border_phase", 0.0)) % 1.0) * perim
-            start = head - seg
-            steps = 24
-
-            def pt(s):
-                s %= perim
-                if s < rw:
-                    return x0 + s, y0
-                if s < rw + rh:
-                    return x1, y0 + (s - rw)
-                if s < 2 * rw + rh:
-                    return x1 - (s - rw - rh), y1
-                return x0, y1 - (s - 2 * rw - rh)
-
-            lines, cur, prev = [], [], None
-            for k in range(steps + 1):
-                raw = start + seg * k / steps
-                sm = raw % perim
-                if prev is not None and sm < prev - 1e-6:
-                    if len(cur) >= 4:
-                        lines.append(cur)
-                    cur = []
-                cur.extend(pt(sm))
-                prev = sm
-            if len(cur) >= 4:
-                lines.append(cur)
-            run_ids = list(c.find_withtag("term_border_run"))
-            for k, item in enumerate(run_ids):
-                if k < len(lines) and len(lines[k]) >= 4:
+            phase = float(getattr(self, "_ps_breath_phase", 0.0))
+            amp = self._PS_BREATH_MAX * 0.5 * (1.0 - math.cos(2.0 * math.pi * phase))
+            wlist = t.get("breath_widgets")
+            if not wlist:
+                wlist = self._ps_breath_collect(t)
+                t["breath_widgets"] = wlist
+            for rec in wlist:
+                col = self._ps_breath_mix(rec[1], self._PS_BREATH_TARGET, amp)
+                if col != rec[2]:
                     try:
-                        c.itemconfigure(item, state="normal")
+                        rec[0].configure(bg=col)
+                    except Exception:
+                        try:
+                            rec[0].configure(background=col)
+                        except Exception:
+                            pass
+                    rec[2] = col
+            frame = int(getattr(self, "_ps_breath_frame", 0))
+            if t.get("breath_pane_color") is None or (frame % 2 == 0):
+                try:
+                    palette = self._app_themes.get(self._app_theme.get(), {}) or {}
+                except Exception:
+                    palette = {}
+                base_term = ("#000000" if t.get("agent") == "claude"
+                             else palette.get("CANVAS", CANVAS))
+                col = self._ps_breath_mix(base_term, self._PS_BREATH_TARGET, amp)
+                if col != t.get("breath_pane_color") and t.get("hwnd"):
+                    try:
+                        self._ps_set_background(idx, bg_override=col)
                     except Exception:
                         pass
-                    c.coords(item, *lines[k])
-                else:
-                    try:
-                        c.itemconfigure(item, state="hidden")
-                    except Exception:
-                        pass
+                    t["breath_pane_color"] = col
         except Exception:
             pass
 
@@ -1725,10 +1744,10 @@ class PowerShellTerminalApp(tk.Tk):
             c.create_oval(4, 4, 14, 14, fill=color, outline=color)
         except Exception:
             pass
-        self._ps_border_draw(idx, t)
+        self._ps_breath_draw(idx, t)
         if (self._ps_light_states[idx]
                 if idx < len(self._ps_light_states) else "") == "done":
-            self._ps_border_kick()
+            self._ps_breath_kick()
 
     def _ps_light_menu(self, idx, event):
         menu = tk.Menu(self, tearoff=0)
@@ -1820,6 +1839,106 @@ class PowerShellTerminalApp(tk.Tk):
             print("[PS] 生成 claude 状态 hook 设置失败:", e)
             return None
 
+    def _ps_ensure_hook_script(self):
+        import tempfile
+        try:
+            py = self._ps_hook_python()
+            if not py:
+                return None, None
+            d = os.path.join(tempfile.gettempdir(), "bjzy_term_hooks")
+            os.makedirs(d, exist_ok=True)
+            script = os.path.join(d, "bjzy_term_state.py")
+            old = ""
+            try:
+                if os.path.isfile(script):
+                    with open(script, "r", encoding="utf-8") as f:
+                        old = f.read()
+            except Exception:
+                old = ""
+            if old != self._PS_HOOK_SCRIPT:
+                with open(script, "w", encoding="utf-8") as f:
+                    f.write(self._PS_HOOK_SCRIPT)
+            return py, script
+        except Exception:
+            return None, None
+
+    def _ps_codex_hook_args(self):
+        try:
+            py, script = self._ps_ensure_hook_script()
+            if not py or not script:
+                return []
+            cmd = '"{}" "{}"'.format(py, script)
+            event_map = [("SessionStart", "session"),
+                         ("UserPromptSubmit", "working"),
+                         ("PreToolUse", "working"),
+                         ("PostToolUse", "working"),
+                         ("Stop", "done"),
+                         ("SessionEnd", "idle")]
+            parts = []
+            for ev, arg in event_map:
+                c = f"{cmd} {arg}"
+                parts.append(f'{ev}=[{{hooks=[{{type="command",command={json.dumps(c)}}}]}}]')
+            return ["-c", "hooks={" + ",".join(parts) + "}"]
+        except Exception as e:
+            print("[PS] 生成 codex hooks 参数失败:", e)
+            return []
+
+    _PS_OPENCODE_PLUGIN = r'''import fs from "node:fs"
+const statePath = process.env.BJZY_TERM_STATE
+function writeState(s) {
+  if (!statePath) return
+  try {
+    const tmp = statePath + ".tmp"
+    fs.writeFileSync(tmp, s)
+    fs.renameSync(tmp, statePath)
+  } catch (e) {}
+}
+export const BjzyTermState = async () => {
+  return {
+    event: async ({ event }) => {
+      try {
+        const type = (event && event.type) || ""
+        const props = (event && event.properties) || {}
+        if (type === "session.idle") {
+          writeState("done")
+        } else if (type === "session.status") {
+          const st = props.status && props.status.type
+          if (st === "busy") writeState("working")
+          else if (st === "idle") writeState("done")
+        } else if (type === "message.updated") {
+          const info = props.info || {}
+          if (info.role === "user") writeState("working")
+        }
+      } catch (e) {}
+    },
+    "chat.message": async () => { writeState("working") },
+    "tool.execute.before": async () => { writeState("working") },
+    "tool.execute.after": async () => { writeState("working") },
+  }
+}
+'''
+
+    def _ps_opencode_plugin_path(self):
+        import tempfile
+        try:
+            d = os.path.join(tempfile.gettempdir(), "bjzy_term_hooks")
+            os.makedirs(d, exist_ok=True)
+            p = os.path.join(d, "bjzy_opencode_state.mjs")
+            old = ""
+            try:
+                if os.path.isfile(p):
+                    with open(p, "r", encoding="utf-8") as f:
+                        old = f.read()
+            except Exception:
+                old = ""
+            if old != self._PS_OPENCODE_PLUGIN:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(self._PS_OPENCODE_PLUGIN)
+            return p
+        except Exception as e:
+            print("[PS] 生成 opencode 状态插件失败:", e)
+            return None
+
     def _ps_state_file(self, idx):
         import tempfile
         d = os.path.join(tempfile.gettempdir(), "bjzy_term_states")
@@ -1861,7 +1980,8 @@ class PowerShellTerminalApp(tk.Tk):
         label = {"ongoing": "进行中（绿红闪烁）", "done": "完成（绿）",
                  "issue": "问题（红）", "": "无状态"}.get(mapped, mapped)
         if st in ("working", "done", "blocked", "idle"):
-            t["status"] = f"🟢🔴 终端 {idx + 1} claude：{label}"
+            who = t.get("agent") or "AI"
+            t["status"] = f"🟢🔴 终端 {idx + 1} {who}：{label}"
             if idx == self._ps_active:
                 try:
                     self._ps_status_var.set(t["status"])
@@ -2414,11 +2534,29 @@ class PowerShellTerminalApp(tk.Tk):
         if agent not in ("", "claude", "codebuddy", "codex", "opencode"):
             agent = ""
         t["agent"] = agent
+        if agent == "opencode":
+            pp = self._ps_opencode_plugin_path()
+            if pp:
+                raw = env.get("OPENCODE_CONFIG_CONTENT", "")
+                try:
+                    cfg = json.loads(raw) if raw.strip() else {}
+                except Exception:
+                    cfg = {}
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                plugins = cfg.get("plugin")
+                if not isinstance(plugins, list):
+                    plugins = []
+                spec = "file:///" + os.path.abspath(pp).replace("\\", "/")
+                if spec not in plugins:
+                    plugins.append(spec)
+                cfg["plugin"] = plugins
+                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg, ensure_ascii=False)
         if agent == "claude":
             # PowerShell 单引号字符串转义：' → ''；Set-Location -LiteralPath 支持任意路径
             esc = cwd.replace("'", "''")
             # 为本次 claude 会话附加临时 --settings（仅本会话生效，不改用户全局配置）
-            # 其中的 hooks 把 claude 工作/完成/阻塞事件写入 BJZY_TERM_STATE 状态文件
+            # 其中的 hooks 把 AI 工作/完成/阻塞事件写入 BJZY_TERM_STATE 状态文件
             hset = self._ps_hook_settings_path(idx)
             if hset:
                 hset_esc = hset.replace("'", "''")
@@ -2429,6 +2567,29 @@ class PowerShellTerminalApp(tk.Tk):
                       "if (Get-Command claude -ErrorAction SilentlyContinue) { "
                       + claude_inv + " } "
                       "else { Write-Host '[终端] 未找到 claude 命令，已进入项目目录，可手动运行 claude' }")
+            cmd += ["-NoExit", "-Command", ps_cmd]
+        elif agent == "codebuddy":
+            esc = cwd.replace("'", "''")
+            hset = self._ps_hook_settings_path(idx)
+            if hset:
+                hset_esc = hset.replace("'", "''")
+                cb_inv = "& codebuddy --settings '" + hset_esc + "'"
+            else:
+                cb_inv = "& codebuddy"
+            ps_cmd = ("Set-Location -LiteralPath '" + esc + "'; "
+                      "if (Get-Command codebuddy -ErrorAction SilentlyContinue) { "
+                      + cb_inv + " } "
+                      "else { Write-Host '[终端] 未找到 codebuddy 命令，已进入项目目录，可手动运行 codebuddy' }")
+            cmd += ["-NoExit", "-Command", ps_cmd]
+        elif agent == "codex":
+            esc = cwd.replace("'", "''")
+            cx_args = self._ps_codex_hook_args()
+            cx_argstr = " ".join("'" + str(a).replace("'", "''") + "'" for a in cx_args)
+            cx_inv = "& codex " + cx_argstr if cx_argstr else "& codex"
+            ps_cmd = ("Set-Location -LiteralPath '" + esc + "'; "
+                      "if (Get-Command codex -ErrorAction SilentlyContinue) { "
+                      + cx_inv + " } "
+                      "else { Write-Host '[终端] 未找到 codex 命令，已进入项目目录，可手动运行 codex' }")
             cmd += ["-NoExit", "-Command", ps_cmd]
         elif agent:
             esc = cwd.replace("'", "''")
@@ -2446,6 +2607,15 @@ class PowerShellTerminalApp(tk.Tk):
                 self._ps_status_var.set(t["status"])
             return
 
+        if agent:
+            if idx >= len(self._ps_light_states):
+                self._ps_light_states.extend([""] * (idx + 1 - len(self._ps_light_states)))
+            self._ps_light_states[idx] = "ongoing"
+            self._ps_refresh_light(t, idx)
+            try:
+                self._save_config()
+            except Exception:
+                pass
         t["status"] = "正在启动终端…"
         if idx == self._ps_active:
             self._ps_status_var.set(t["status"])
@@ -3008,13 +3178,17 @@ class PowerShellTerminalApp(tk.Tk):
         lum = 0.299 * r + 0.587 * g + 0.114 * b
         return "#f0f0f0" if lum < 140 else "#1a1a1a"
 
-    def _ps_set_background(self, idx=None):
-        """把指定终端控制台背景/默认前景色设为当前配置（ColorTable[0]/[7]）。"""
+    def _ps_set_background(self, idx=None, bg_override=None):
+        """把指定终端控制台背景/默认前景色设为当前配置（ColorTable[0]/[7]）。
+        bg_override 非空时临时覆盖背景（完成态呼吸动画用）。"""
         idx = self._ps_active if idx is None else idx
         t = self._ps_term(idx)
         if not t or not t["hwnd"]:
             return
-        if t.get("agent") == "claude":
+        if bg_override:
+            bg = bg_override
+            fg = self._ps_fg_for_bg(bg)
+        elif t.get("agent") == "claude":
             # 运行 claude 的终端固定纯黑底浅色字（亮色主题下 Claude Code TUI 可读性差）
             bg, fg = "#000000", "#f0f0f0"
         else:
@@ -4034,13 +4208,13 @@ class PowerShellTerminalApp(tk.Tk):
             except Exception:
                 pass
             self._ps_light_job = None
-        brjob = getattr(self, "_ps_border_job", None)
+        brjob = getattr(self, "_ps_breath_job", None)
         if brjob:
             try:
                 self.after_cancel(brjob)
             except Exception:
                 pass
-            self._ps_border_job = None
+            self._ps_breath_job = None
         bjob = getattr(self, "_ps_buffer_guard_job", None)
         if bjob:
             try:

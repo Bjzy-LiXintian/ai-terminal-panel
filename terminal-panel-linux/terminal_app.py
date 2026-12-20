@@ -1100,8 +1100,12 @@ class TerminalApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("🖥 终端 — Linux")
-        self.geometry("1500x900")
-        self.minsize(900, 600)
+        # 初始/最小尺寸按当前屏幕裁剪：小屏笔记本（如 1096x685 逻辑屏）上写死
+        # 1500x900 + minsize(900,600) 时，最小高度超过可用工作区，最大化会超出屏幕底部
+        sw = max(640, int(self.winfo_screenwidth()))
+        sh = max(480, int(self.winfo_screenheight()))
+        self.geometry(f"{min(1500, max(640, sw - 40))}x{min(900, max(480, sh - 120))}")
+        self.minsize(min(900, max(640, sw - 40)), min(600, max(420, sh - 120)))
 
         self._config_file = os.path.join(_app_dir(), "config.json")
         # ── 状态（与原程序初始化一致）──
@@ -1247,6 +1251,8 @@ class TerminalApp(tk.Tk):
     _TERM_MIN_CARD_W = 340
     _TERM_MIN_CELL_H = 200
     _TERM_FALLBACK_WH = (1462, 790)
+    _TERM_HINT_FULL = ("每终端内嵌真实终端 · 双击 📁 路径 → 运行 claude · "
+                       "左轨=Claude回复 / 右轨=我的提问（悬停预览·点击跳转）· 右键清除/重命名")
     _TERM_HOOK_SCRIPT = '''import json, os, sys, time
 state_path = os.environ.get("BJZY_TERM_STATE")
 if not state_path:
@@ -1318,9 +1324,12 @@ except Exception:
             font=("Microsoft YaHei UI", 8, "bold"), padx=10, pady=2,
             cursor="hand2")
         self._dir_sync_btn.pack(side=tk.LEFT, padx=(12, 0))
-        tk.Label(bar, text="每终端内嵌真实终端 · 双击 📁 路径 → 运行 claude · 左轨=Claude回复 / 右轨=我的提问（悬停预览·点击跳转）· 右键清除/重命名",
-                 bg=PANEL, fg=DIM,
-                 font=("Microsoft YaHei UI", 8)).pack(side=tk.LEFT, padx=(10, 0))
+        self._term_bar = bar
+        self._term_hint_lbl = tk.Label(bar, text=self._TERM_HINT_FULL,
+                                       bg=PANEL, fg=DIM,
+                                       font=("Microsoft YaHei UI", 8))
+        self._term_hint_lbl.pack(side=tk.LEFT, padx=(10, 0))
+        self._term_bar.bind("<Configure>", self._term_bar_on_resize)
 
         for n in range(self._TERM_MAX, 0, -1):
             b = RoundedButton(bar, text=str(n), bg=ENTRY, fg=TEXT, relief=tk.FLAT,
@@ -3240,6 +3249,48 @@ export const BjzyTermState = async () => {
         if path:
             self._term_set_status(f"📁 终端 {idx + 1} 完整路径：{path}")
 
+    def _term_bar_on_resize(self, event=None):
+        """顶栏变窄（小屏笔记本）时按可用宽度截断提示文字，
+        避免长提示把右侧「数量: 1-12」按钮挤出屏幕。"""
+        bar = getattr(self, "_term_bar", None)
+        lbl = getattr(self, "_term_hint_lbl", None)
+        if not bar or not lbl:
+            return
+        try:
+            w = int(event.width) if event is not None else int(bar.winfo_width())
+            if w <= 1:
+                return
+            others = 0
+            for ch in bar.winfo_children():
+                if ch is lbl:
+                    continue
+                try:
+                    others += int(ch.winfo_reqwidth())
+                except Exception:
+                    pass
+            # 各子控件 pack 的左右 padx 合计：左 10+12+10，右 2+12*3
+            avail = w - others - 70
+            import tkinter.font as tkfont
+            f = tkfont.Font(font=lbl.cget("font"))
+            full = self._TERM_HINT_FULL
+            if f.measure(full) <= avail:
+                text = full
+            elif avail <= f.measure("…"):
+                text = ""
+            else:
+                lo, hi = 0, len(full)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if f.measure(full[:mid].rstrip() + "…") <= avail:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                text = full[:lo].rstrip() + "…" if lo > 0 else ""
+            if str(lbl.cget("text")) != text:
+                lbl.config(text=text)
+        except Exception:
+            pass
+
     def _term_fit_path_label(self, t, path):
         """按卡片实际宽度 + 字体度量截断路径显示文本（带省略号，不依赖硬编码字符宽度）。"""
         try:
@@ -3452,6 +3503,9 @@ export const BjzyTermState = async () => {
         if idx < 0 or idx >= len(self._term_cards):
             return
         menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="📋 粘贴",
+                         command=lambda i=idx: self._term_paste_clipboard(i))
+        menu.add_separator()
         phrases = getattr(self, "_term_quick_phrases", [])
         if not phrases:
             menu.add_command(label="（还没有常用语）", state="disabled")
@@ -3538,6 +3592,43 @@ export const BjzyTermState = async () => {
         if len(s) > limit:
             s = s[:limit].rstrip() + "…"
         return s or "（空）"
+
+    def _term_paste_clipboard(self, idx):
+        """把系统剪贴板文本粘贴进该终端输入框（不走回车，括号粘贴由 tmux -p 处理）。"""
+        try:
+            text = self.clipboard_get()
+        except Exception:
+            text = ""
+        if not text:
+            self._term_set_status("⚠ 剪贴板为空，无法粘贴")
+            return
+        t = self._term_cards[idx] if 0 <= idx < len(self._term_cards) else None
+        sock = (t or {}).get("tmux_sock") or ""
+        if not t or not sock:
+            self._term_set_status(
+                "⚠ 该终端未运行在 tmux 会话里，无法粘贴")
+            return
+        try:
+            r = subprocess.run(
+                ["tmux", "-L", sock, "load-buffer", "-b", "bjzy_paste", "-"],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+            if r.returncode != 0:
+                raise RuntimeError("load-buffer 失败")
+            r = subprocess.run(
+                ["tmux", "-L", sock, "paste-buffer", "-p", "-d",
+                 "-b", "bjzy_paste", "-t", "main"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+            if r.returncode != 0:
+                raise RuntimeError("paste-buffer 失败")
+        except Exception as e:
+            self._term_set_status(f"⚠ 粘贴失败：{e}")
+            return
+        try:
+            self._term_focus(idx)
+        except Exception:
+            pass
+        self._term_set_status(f"📋 已粘贴 {len(text)} 个字符")
 
     def _term_quick_send(self, idx, pi):
         """把第 pi 条常用语粘贴进该终端输入框并回车发送给 claude。"""

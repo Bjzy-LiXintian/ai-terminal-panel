@@ -718,6 +718,8 @@ def _get_user32():
         wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user32.GetClientRect.argtypes = [
         wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
     user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     user32.GetSystemMetrics.restype = ctypes.c_int
     user32.MoveWindow.argtypes = [
@@ -831,6 +833,7 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_toplevel_hwnd = None
         self._ps_paste_requested = False
         self._ps_click_pt = None
+        self._ps_right_click_pt = None
         self._ps_marker_job = None
         self._ps_marker_tip = None
         self._ps_snippets = [[] for _ in range(12)]
@@ -1886,6 +1889,8 @@ class PowerShellTerminalApp(tk.Tk):
                        lambda e, i=idx, s=_side: self._ps_rail_leave(i, s))
             _rail.bind("<Button-1>",
                        lambda e, i=idx, s=_side: self._ps_rail_click(i, s, e))
+            _rail.bind("<Button-3>",
+                       lambda e, i=idx: self._ps_path_menu(i, e))
         matrix = tk.Canvas(cell, bg="#000000", highlightthickness=0, bd=0,
                            takefocus=0)
         matrix.bind("<Button-1>", lambda e, i=idx: self._ps_matrix_dismiss(i))
@@ -3315,13 +3320,15 @@ export const BjzyTermState = async () => {
         self._ps_refresh_path_text(t, idx)
         self._save_config()
 
-    def _ps_path_menu(self, idx, event):
-        """右键路径行：设置/清除子项目路径。"""
+    def _ps_build_term_menu(self, idx):
+        """终端/路径右键菜单：粘贴到该终端 + 子项目路径与 AI 运行入口。"""
         menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="📋 粘贴",
+                         command=lambda i=idx: self._ps_paste_clipboard_to(i))
+        menu.add_separator()
         full_path = self._ps_paths[idx].strip() if idx < len(self._ps_paths) else ""
         menu.add_command(label=f"📁 {full_path or '(未设置路径)'}",
                          state="disabled", command=lambda: None)
-        menu.add_separator()
         menu.add_command(label="选择/更换子项目路径…",
                          command=lambda: self._ps_pick_project_path(idx))
         menu.add_command(label="清除路径", command=lambda: self._ps_clear_project_path(idx))
@@ -3334,8 +3341,20 @@ export const BjzyTermState = async () => {
                          command=lambda: self._ps_on_agent_btn(idx, "codex"))
         menu.add_command(label="🧩 运行 opencode",
                          command=lambda: self._ps_on_agent_btn(idx, "opencode"))
+        return menu
+
+    def _ps_path_menu(self, idx, event):
+        """右键路径行：弹出终端右键菜单。"""
+        menu = self._ps_build_term_menu(idx)
         try:
-            menu.tk_popup(event.x_root, event.y_root)
+            menu.tk_popup(int(event.x_root), int(event.y_root))
+        finally:
+            menu.grab_release()
+
+    def _ps_term_menu_at(self, idx, x_root, y_root):
+        menu = self._ps_build_term_menu(idx)
+        try:
+            menu.tk_popup(int(x_root), int(y_root))
         finally:
             menu.grab_release()
 
@@ -4855,6 +4874,35 @@ export const BjzyTermState = async () => {
             return
         self._ps_paste_text(text)
 
+    def _ps_paste_clipboard_to(self, idx):
+        """把系统剪贴板文本粘贴进指定终端（右键菜单「📋 粘贴」）。"""
+        try:
+            text = self.clipboard_get()
+        except Exception:
+            text = ""
+        if not text:
+            try:
+                self._ps_status_var.set("⚠ 剪贴板为空，无法粘贴")
+            except Exception:
+                pass
+            return
+        t = self._ps_term(idx)
+        if not t or not t.get("hwnd"):
+            try:
+                self._ps_status_var.set("⚠ 该终端尚未启动，无法粘贴")
+            except Exception:
+                pass
+            return
+        if idx != self._ps_active:
+            self._ps_active = idx
+            self._ps_refresh_term_buttons()
+        self._ps_activate(idx)
+        self._ps_paste_text(text, idx)
+        try:
+            self._ps_status_var.set(f"📋 已粘贴 {len(text)} 个字符")
+        except Exception:
+            pass
+
     # ── 常用文本片段（每终端独立一套，每个片段一个 .txt 文本文件）──
 
     def _ps_snippet_dir(self, idx):
@@ -5454,15 +5502,45 @@ export const BjzyTermState = async () => {
             self._ps_hook_handle, nCode, wParam, lParam)
 
     def _ps_low_level_mouse_proc(self, nCode, wParam, lParam):
-        """全局鼠标钩子：只记录左键按下时的屏幕坐标，主线程轮询判断落在哪个终端。"""
-        if nCode == 0 and wParam == 0x0201:  # HC_ACTION, WM_LBUTTONDOWN
+        """全局鼠标钩子：左键记录坐标供主线程激活终端；右键在终端窗口内吞掉
+        conhost 默认 QuickEdit 粘贴/选择，交给主线程弹 Tk 右键菜单。"""
+        if nCode == 0:
             try:
-                ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
-                self._ps_click_pt = (int(ms.pt_x), int(ms.pt_y))
+                if wParam == 0x0201:  # WM_LBUTTONDOWN
+                    ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                    self._ps_click_pt = (int(ms.pt_x), int(ms.pt_y))
+                elif wParam in (0x0204, 0x0205):  # WM_RBUTTONDOWN / UP
+                    ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                    pt = (int(ms.pt_x), int(ms.pt_y))
+                    if self._ps_point_over_terminal(pt):
+                        if wParam == 0x0204:
+                            self._ps_right_click_pt = pt
+                        return 1  # 吞掉，避免 conhost 自己处理右键
             except Exception:
                 pass
         return self._get_user32().CallNextHookEx(
             self._ps_mouse_hook_handle, nCode, wParam, lParam)
+
+    def _ps_point_over_terminal(self, pt):
+        """判断屏幕坐标是否落在某个已嵌入的 conhost 窗口上（钩子线程可用）。"""
+        try:
+            user32 = self._get_user32()
+            wnd = user32.WindowFromPoint(wintypes.POINT(int(pt[0]), int(pt[1])))
+            if not wnd:
+                return False
+            terms = list(getattr(self, "_ps_terminals", None) or [])
+            cur = int(wnd)
+            for _ in range(10):
+                if not cur:
+                    break
+                for t in terms:
+                    th = t.get("hwnd") if isinstance(t, dict) else None
+                    if th and int(th) == cur:
+                        return True
+                cur = int(user32.GetParent(cur) or 0)
+        except Exception:
+            pass
+        return False
 
     def _ps_hook_should_handle(self):
         """仅当主窗口前台 + PowerShell 页签可见 + 存在已嵌入终端时才拦截。"""
@@ -5490,18 +5568,18 @@ export const BjzyTermState = async () => {
             self._ps_click_pt = None
             if getattr(self, "_ps_tab_active", False):
                 self._ps_handle_terminal_click(pt)
+        rpt = getattr(self, "_ps_right_click_pt", None)
+        if rpt is not None:
+            self._ps_right_click_pt = None
+            if getattr(self, "_ps_tab_active", False):
+                self._ps_handle_terminal_right_click(rpt)
         self.after(60, self._ps_poll_paste)
 
-    def _ps_handle_terminal_click(self, pt):
-        """点在某个已嵌入终端窗口内 → 激活该终端（更新顶部标签高亮）并把键盘
-        焦点交给它的控制台；这样无需先点顶部「终端 N」按钮即可直接打字。"""
+    def _ps_terminal_hit_at(self, pt):
+        """返回屏幕坐标命中的终端下标（未命中 None）。"""
         try:
             px, py = pt
             user32 = self._get_user32()
-            top = getattr(self, "_ps_toplevel_hwnd", None)
-            if top and int(user32.GetForegroundWindow() or 0) != int(top):
-                return
-            hit = None
             for i in range(len(self._ps_terminals)):
                 t = self._ps_term(i)
                 if not t or not t.get("started") or not t.get("hwnd"):
@@ -5517,8 +5595,36 @@ export const BjzyTermState = async () => {
                 except Exception:
                     continue
                 if fw > 10 and fh > 10 and fx <= px <= fx + fw and fy <= py <= fy + fh:
-                    hit = i
-                    break
+                    return i
+        except Exception:
+            pass
+        return None
+
+    def _ps_handle_terminal_right_click(self, pt):
+        """右键点在已嵌入终端窗口内 → 激活该终端并弹出右键菜单（含 📋 粘贴）。"""
+        try:
+            hit = self._ps_terminal_hit_at(pt)
+            if hit is None:
+                return
+            t = self._ps_term(hit)
+            if hit != self._ps_active:
+                self._ps_active = hit
+                self._ps_refresh_term_buttons()
+                self._ps_status_var.set(t["status"])
+            self._ps_activate(hit)
+            self._ps_term_menu_at(hit, pt[0], pt[1])
+        except Exception:
+            pass
+
+    def _ps_handle_terminal_click(self, pt):
+        """点在某个已嵌入终端窗口内 → 激活该终端（更新顶部标签高亮）并把键盘
+        焦点交给它的控制台；这样无需先点顶部「终端 N」按钮即可直接打字。"""
+        try:
+            user32 = self._get_user32()
+            top = getattr(self, "_ps_toplevel_hwnd", None)
+            if top and int(user32.GetForegroundWindow() or 0) != int(top):
+                return
+            hit = self._ps_terminal_hit_at(pt)
             if hit is None:
                 return
             t = self._ps_term(hit)

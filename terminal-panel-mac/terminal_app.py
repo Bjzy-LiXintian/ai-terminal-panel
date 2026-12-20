@@ -4098,6 +4098,9 @@ export const BjzyTermState = async () => {
         if idx < 0 or idx >= len(self._term_cards):
             return
         menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="📋 粘贴",
+                         command=lambda i=idx: self._term_paste_clipboard(i))
+        menu.add_separator()
         phrases = getattr(self, "_term_quick_phrases", [])
         if not phrases:
             menu.add_command(label="（还没有常用语）", state="disabled")
@@ -4184,6 +4187,31 @@ export const BjzyTermState = async () => {
         if len(s) > limit:
             s = s[:limit].rstrip() + "…"
         return s or "（空）"
+
+    def _term_paste_clipboard(self, idx):
+        """把系统剪贴板文本粘贴进该终端（括号粘贴由终端模式决定，不走回车）。"""
+        try:
+            text = self.clipboard_get()
+        except Exception:
+            text = ""
+        if not text:
+            self._term_set_status("⚠ 剪贴板为空，无法粘贴")
+            return
+        t = self._term_cards[idx] if 0 <= idx < len(self._term_cards) else None
+        emu = (t or {}).get("emu")
+        if not t or not emu or not getattr(emu, "_alive", False):
+            self._term_set_status("⚠ 该终端未运行，无法粘贴")
+            return
+        try:
+            emu._send_paste(text)
+        except Exception as e:
+            self._term_set_status(f"⚠ 粘贴失败：{e}")
+            return
+        try:
+            emu.focus_term()
+        except Exception:
+            pass
+        self._term_set_status(f"📋 已粘贴 {len(text)} 个字符")
 
     def _term_quick_send(self, idx, pi):
         """把第 pi 条常用语粘贴进该终端输入框并回车发送给 claude。"""

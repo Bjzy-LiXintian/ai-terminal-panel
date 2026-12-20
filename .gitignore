@@ -4,3 +4,5 @@ config.json
 config.json.tmp
 .DS_Store
 ps_snippets/
+powershell_terminal_error.log
+powershell_terminal_crash.txt

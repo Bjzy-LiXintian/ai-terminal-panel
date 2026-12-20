@@ -130,6 +130,353 @@ def _app_dir():
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
 
+
+# ════════════════════════════════════════════════════════════════
+# AI 会话记录解析（终端左右问答标记轨道用）
+#   Claude/CodeBuddy: ~/.claude|~/.codebuddy/projects/<slug>/<session>.jsonl
+#   OpenCode: ~/.local/share/opencode/opencode.db（SQLite）
+# ════════════════════════════════════════════════════════════════
+
+def claude_projects_root():
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(
+        os.path.expanduser("~"), ".claude")
+    return os.path.join(base, "projects")
+
+
+def _ai_project_slug(path):
+    try:
+        abspath = os.path.abspath(path or "")
+    except Exception:
+        abspath = ""
+    return re.sub(r"[^A-Za-z0-9]", "-", abspath)
+
+
+def claude_project_dir_for_path(path):
+    return os.path.join(claude_projects_root(), _ai_project_slug(path))
+
+
+def _claude_fmt_time(ts):
+    if not isinstance(ts, str) or not ts:
+        return ""
+    try:
+        dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt.astimezone().strftime("%m-%d %H:%M")
+    except Exception:
+        return ts[11:16] if len(ts) >= 16 else ""
+
+
+def _fmt_ms_time(ms):
+    try:
+        return datetime.datetime.fromtimestamp(float(ms) / 1000.0).strftime("%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def _qa_match_norm(text):
+    """终端跳转匹配用的归一化：只保留文字/数字/汉字，去掉空白、标点和 markdown 符号。"""
+    if not isinstance(text, str) or not text:
+        return ""
+    return re.sub(r"[\W_]+", "", text)
+
+
+def _pane_is_prompt_line(line):
+    """判断终端画面行是否是用户提问行（ASCII/UNICODE 提示符）。"""
+    s = (line or "").lstrip()
+    return (s.startswith("❯") or s.startswith(">")
+            or s.startswith("┃") or s.startswith("│"))
+
+
+def _claude_clean_user_text(text):
+    if not isinstance(text, str):
+        return ""
+    text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S)
+    text = text.strip()
+    if not text:
+        return ""
+    for prefix in ("[Request interrupted", "<command-", "<local-command", "Caveat:"):
+        if text.startswith(prefix):
+            return ""
+    return text
+
+
+def _claude_content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "tool_result":
+                return None
+            if btype == "text":
+                t = block.get("text")
+                if t:
+                    parts.append(t)
+        return "\n".join(parts)
+    return ""
+
+
+def parse_claude_transcript(transcript_path):
+    """解析会话 JSONL → [{'q','a','q_time','a_time'}, ...]（按提问轮次聚合）。"""
+    turns = []
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+    except Exception:
+        return turns
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(d, dict) or d.get("isSidechain"):
+            continue
+        typ = d.get("type")
+        if typ == "user":
+            if d.get("isMeta"):
+                continue
+            msg = d.get("message") or {}
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if isinstance(content, list):
+                if any(isinstance(b, dict) and b.get("type") == "tool_result"
+                       for b in content):
+                    continue
+            text = _claude_clean_user_text(_claude_content_text(content))
+            if not text:
+                continue
+            turns.append({
+                "q": text, "a": "",
+                "q_time": _claude_fmt_time(d.get("timestamp")), "a_time": "",
+            })
+        elif typ == "assistant":
+            msg = d.get("message") or {}
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            parts = [b.get("text") for b in content
+                     if isinstance(b, dict) and b.get("type") == "text"
+                     and b.get("text")]
+            if not parts:
+                continue
+            text = "\n".join(parts).strip()
+            if not text:
+                continue
+            ts = _claude_fmt_time(d.get("timestamp"))
+            if turns:
+                cur = turns[-1]
+                cur["a"] = (cur["a"] + "\n\n" + text) if cur["a"] else text
+                if ts:
+                    cur["a_time"] = ts
+            else:
+                turns.append({"q": "（会话开始）", "a": text,
+                              "q_time": ts, "a_time": ts})
+    return turns
+
+
+def _find_latest_jsonl(project_dir, min_mtime=0.0):
+    try:
+        names = [n for n in os.listdir(project_dir) if n.endswith(".jsonl")]
+    except Exception:
+        return ""
+    best, best_t = "", 0.0
+    for n in names:
+        p = os.path.join(project_dir, n)
+        try:
+            mt = os.path.getmtime(p)
+        except Exception:
+            continue
+        if mt < min_mtime:
+            continue
+        if mt > best_t:
+            best_t, best = mt, p
+    return best
+
+
+def find_latest_claude_transcript(project_path, min_mtime=0.0):
+    return _find_latest_jsonl(claude_project_dir_for_path(project_path), min_mtime)
+
+
+def codebuddy_projects_root():
+    base = os.environ.get("CODEBUDDY_CONFIG_DIR") or os.path.join(
+        os.path.expanduser("~"), ".codebuddy")
+    return os.path.join(base, "projects")
+
+
+def codebuddy_project_dir_for_path(path):
+    """CodeBuddy 项目目录名：路径斜杠→'-'（保留空格），兼容非字母数字→'-'的旧版。"""
+    try:
+        abspath = os.path.abspath(path or "")
+    except Exception:
+        abspath = ""
+    root = codebuddy_projects_root()
+    dashed = abspath.lstrip("/\\").replace("/", "-").replace("\\", "-")
+    safe = re.sub(r"[^A-Za-z0-9]", "-", abspath)
+    for slug in (dashed, safe, safe.lstrip("-")):
+        if slug:
+            d = os.path.join(root, slug)
+            if os.path.isdir(d):
+                return d
+    return os.path.join(root, dashed or safe)
+
+
+def find_latest_codebuddy_transcript(project_path, min_mtime=0.0):
+    return _find_latest_jsonl(codebuddy_project_dir_for_path(project_path), min_mtime)
+
+
+def parse_codebuddy_transcript(transcript_path):
+    """解析 CodeBuddy 会话 JSONL → 与 Claude 相同结构的 turns 列表。"""
+    turns = []
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+    except Exception:
+        return turns
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(d, dict) or d.get("type") != "message":
+            continue
+        role = d.get("role")
+        content = d.get("content")
+        parts = []
+        if isinstance(content, list):
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") in ("input_text", "output_text", "text"):
+                    t = b.get("text")
+                    if t:
+                        parts.append(t)
+        elif isinstance(content, str):
+            parts.append(content)
+        text = "\n".join(parts).strip()
+        if not text:
+            continue
+        ts = _fmt_ms_time(d.get("timestamp"))
+        if role == "user":
+            turns.append({"q": text, "a": "", "q_time": ts, "a_time": ""})
+        elif role == "assistant":
+            if turns:
+                cur = turns[-1]
+                cur["a"] = (cur["a"] + "\n\n" + text) if cur["a"] else text
+                if ts:
+                    cur["a_time"] = ts
+            else:
+                turns.append({"q": "（会话开始）", "a": text,
+                              "q_time": ts, "a_time": ts})
+    return turns
+
+
+def opencode_db_path():
+    """定位 OpenCode 的 SQLite 数据库（兼容 Windows/Linux/macOS 常见位置）。"""
+    cands = []
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        cands.append(os.path.join(xdg, "opencode", "opencode.db"))
+    home = os.path.expanduser("~")
+    cands.append(os.path.join(home, ".local", "share", "opencode", "opencode.db"))
+    for env in ("LOCALAPPDATA", "APPDATA"):
+        base = os.environ.get(env)
+        if base:
+            cands.append(os.path.join(base, "opencode", "opencode.db"))
+    for p in cands:
+        try:
+            if p and os.path.isfile(p):
+                return p
+        except Exception:
+            pass
+    return cands[0] if cands else ""
+
+
+def parse_opencode_transcript(db_path, project_path, min_ms=0):
+    """从 OpenCode SQLite 库读取该目录当前会话 → turns 列表。"""
+    turns = []
+    if not db_path or not os.path.isfile(db_path):
+        return turns
+    con = None
+    try:
+        import sqlite3
+        import urllib.parse
+        uri = "file:" + urllib.parse.quote(os.path.abspath(db_path)) + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=0.3)
+        cur = con.cursor()
+        rows = cur.execute(
+            "select id, directory from session where parent_id is null "
+            "and time_updated >= ? order by time_updated desc limit 50",
+            (int(min_ms or 0),)).fetchall()
+        want = os.path.normpath(os.path.abspath(project_path or "")) if project_path else ""
+        sid = ""
+        for row in rows:
+            if not want or os.path.normpath(str(row[1] or "")) == want:
+                sid = row[0]
+                break
+        if not sid:
+            return turns
+        msgs = cur.execute(
+            "select id, time_created, data from message where session_id=? "
+            "order by time_created, rowid", (sid,)).fetchall()
+        parts = cur.execute(
+            "select message_id, data from part where session_id=? "
+            "order by time_created, rowid", (sid,)).fetchall()
+        pm = {}
+        for mid, pdata in parts:
+            try:
+                pd = json.loads(pdata)
+            except Exception:
+                continue
+            pm.setdefault(mid, []).append(pd)
+        for mid, tc, mdata in msgs:
+            try:
+                m = json.loads(mdata)
+            except Exception:
+                continue
+            role = m.get("role")
+            texts = []
+            for pd in pm.get(mid, []):
+                if (pd.get("type") == "text" and not pd.get("synthetic")
+                        and pd.get("text")):
+                    texts.append(pd["text"])
+            text = "\n\n".join(texts).strip()
+            if not text:
+                continue
+            ts = _fmt_ms_time(tc)
+            if role == "user":
+                turns.append({"q": text, "a": "", "q_time": ts, "a_time": ""})
+            elif role == "assistant":
+                if turns:
+                    cur_t = turns[-1]
+                    cur_t["a"] = ((cur_t["a"] + "\n\n" + text)
+                                  if cur_t["a"] else text)
+                    if ts:
+                        cur_t["a_time"] = ts
+                else:
+                    turns.append({"q": "（会话开始）", "a": text,
+                                  "q_time": ts, "a_time": ts})
+    except Exception:
+        pass
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    return turns
+
+
 def _apply_theme_to_globals(palette):
     """把主题色同步到模块级颜色常量 + ui_theme + widgets。"""
     g = globals()
@@ -272,6 +619,13 @@ class _KBDLLHOOKSTRUCT(ctypes.Structure):
                 ("dwExtraInfo", ctypes.c_size_t)]
 
 
+class _MSLLHOOKSTRUCT(ctypes.Structure):
+    """WH_MOUSE_LL 钩子回调的 MSLLHOOKSTRUCT（仅取屏幕坐标 pt）。"""
+    _fields_ = [("pt_x", ctypes.c_long), ("pt_y", ctypes.c_long),
+                ("mouseData", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
 class _GUITHREADINFO(ctypes.Structure):
     """GUI 线程焦点信息（GetGUIThreadInfo 用，定位当前持焦点的终端）。"""
     _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
@@ -408,6 +762,8 @@ def _get_user32():
     user32.CallNextHookEx.argtypes = [
         wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
     user32.CallNextHookEx.restype = ctypes.c_longlong
+    user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+    user32.UnhookWindowsHookEx.restype = wintypes.BOOL
     # ── PowerShell 终端：焦点判断 / 键盘钩子相关 ──
     user32.GetForegroundWindow.restype = wintypes.HWND
     user32.GetGUIThreadInfo.argtypes = [
@@ -470,9 +826,13 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_tab_active = True
         self._ps_hook_alive = False
         self._ps_hook_handle = None
+        self._ps_mouse_hook_handle = None
         self._ps_hook_thread_id = None
         self._ps_toplevel_hwnd = None
         self._ps_paste_requested = False
+        self._ps_click_pt = None
+        self._ps_marker_job = None
+        self._ps_marker_tip = None
         self._ps_snippets = [[] for _ in range(12)]
         self._ps_notes = [""] * 12
         self._ps_names = [""] * 12
@@ -527,6 +887,17 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_tab_active = True
         self._build_ps_tab(self._tab_ps)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def report_callback_exception(self, exc, val, tb):
+        """Tk 回调异常统一写日志文件（程序带控制台脱离后 stderr 不可见，避免静默丢失）。"""
+        try:
+            import traceback
+            detail = "".join(traceback.format_exception(exc, val, tb))
+            log_path = os.path.join(_app_dir(), "powershell_terminal_error.log")
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(time.strftime("[%Y-%m-%d %H:%M:%S]\n") + detail + "\n")
+        except Exception:
+            pass
 
     def _on_close(self):
         try:
@@ -715,6 +1086,7 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_light_schedule()
         self._ps_matrix_schedule(self._PS_MATRIX_IDLE_MS)
         self._ps_buffer_guard_schedule()
+        self._ps_marker_schedule()
         self.after(300, lambda: self._ps_start(0))
         self._dir_sync_start()
 
@@ -1323,12 +1695,6 @@ class PowerShellTerminalApp(tk.Tk):
             pass
         self._active_app_palette = dict(new)
         self.configure(bg=new["BG"])
-        try:
-            for _i in range(len(getattr(self, "_term_cards", []) or [])):
-                for _side in ("a", "q"):
-                    self._term_rail_draw(_i, _side)
-        except Exception:
-            pass
         if persist:
             try:
                 self._save_config()
@@ -1455,9 +1821,9 @@ class PowerShellTerminalApp(tk.Tk):
         return b
 
     def _ps_new_terminal(self, idx):
-        """新建一个终端：外层 cell（备注行 + 子项目路径行 + 宿主 Frame）+ 状态 dict（进程惰性启动）。"""
+        """新建一个终端：外层 cell（标题行[含备注/路径/AI按钮] + 宿主 Frame）+ 状态 dict（进程惰性启动）。"""
         cell = tk.Frame(self._ps_hosts_container, bg=CARD)
-        cell.rowconfigure(2, weight=1)
+        cell.rowconfigure(1, weight=1)
         cell.columnconfigure(0, weight=1)
         hdr = tk.Frame(cell, bg=CARD)
         hdr.grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 1))
@@ -1480,26 +1846,46 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_agent_button(hdr, "claude", "Claude",
                               lambda i=idx: self._ps_run_claude_button(i)).pack(
             side=tk.RIGHT, padx=(0, 2))
+        # 路径与 ✎ 并入标题行（AI 按钮这一行），不再单独占一行，省出终端垂直面积
+        edit_b = tk.Label(hdr, text="✎", bg=CARD, fg=DIM,
+                          font=("Microsoft YaHei UI", 8), cursor="hand2")
+        edit_b.pack(side=tk.RIGHT, padx=(2, 4))
+        edit_b.bind("<Button-1>", lambda e, i=idx: self._ps_pick_project_path(i))
         note = tk.Label(hdr, bg=CARD, fg=DIM, anchor="w",
                         font=("Microsoft YaHei UI", 8), cursor="hand2")
-        note.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        note.pack(side=tk.LEFT, fill=tk.X, expand=False)
         note.bind("<Button-1>", lambda e, i=idx: self._ps_edit_note(i))
-        # 子项目路径行：双击文字 → cd 该路径并运行 claude；✎ → 选择/更换目录
-        prow = tk.Frame(cell, bg=CARD)
-        prow.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 1))
-        path_lbl = tk.Label(prow, bg=CARD, fg=DIM, anchor="w",
-                            width=self._PS_PATH_LABEL_WIDTH,
+        # 子项目路径：双击文字 → cd 该路径并运行 claude；右键菜单；✎ → 选择/更换目录
+        path_lbl = tk.Label(hdr, bg=ENTRY, fg=DIM, anchor="w", padx=5, pady=1,
                             font=("Microsoft YaHei UI", 8), cursor="hand2")
-        path_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        path_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
         path_lbl.bind("<Double-Button-1>", lambda e, i=idx: self._ps_on_path_dblclick(i))
         path_lbl.bind("<Button-3>", lambda e, i=idx: self._ps_path_menu(i, e))
         path_lbl.bind("<Enter>", lambda e, i=idx: self._ps_show_full_path(i))
-        edit_b = tk.Label(prow, text="✎", bg=CARD, fg=DIM,
-                          font=("Microsoft YaHei UI", 8), cursor="hand2")
-        edit_b.pack(side=tk.RIGHT, padx=(4, 0))
-        edit_b.bind("<Button-1>", lambda e, i=idx: self._ps_pick_project_path(i))
-        host = tk.Frame(cell, bg=CARD)
-        host.grid(row=2, column=0, sticky="nsew")
+        # 主体：左标记轨道（AI 回复）+ 内嵌控制台宿主 Frame + 右标记轨道（我的提问）
+        body = tk.Frame(cell, bg=CARD)
+        body.grid(row=1, column=0, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=0)
+        body.columnconfigure(1, weight=1)
+        body.columnconfigure(2, weight=0)
+        left_rail = tk.Canvas(body, width=16, bg=CARD, highlightthickness=0,
+                              cursor="hand2", takefocus=0)
+        left_rail.grid(row=0, column=0, sticky="ns")
+        host = tk.Frame(body, bg=CARD)
+        host.grid(row=0, column=1, sticky="nsew")
+        right_rail = tk.Canvas(body, width=16, bg=CARD, highlightthickness=0,
+                               cursor="hand2", takefocus=0)
+        right_rail.grid(row=0, column=2, sticky="ns")
+        for _side, _rail in (("a", left_rail), ("q", right_rail)):
+            _rail.bind("<Configure>",
+                       lambda e, i=idx, s=_side: self._ps_rail_draw(i, s))
+            _rail.bind("<Motion>",
+                       lambda e, i=idx, s=_side: self._ps_rail_hover(i, s, e))
+            _rail.bind("<Leave>",
+                       lambda e, i=idx, s=_side: self._ps_rail_leave(i, s))
+            _rail.bind("<Button-1>",
+                       lambda e, i=idx, s=_side: self._ps_rail_click(i, s, e))
         matrix = tk.Canvas(cell, bg="#000000", highlightthickness=0, bd=0,
                            takefocus=0)
         matrix.bind("<Button-1>", lambda e, i=idx: self._ps_matrix_dismiss(i))
@@ -1509,13 +1895,18 @@ class PowerShellTerminalApp(tk.Tk):
              "light": light, "matrix": matrix,
              "matrix_active": False, "matrix_dismissed": False,
              "matrix_cols": None, "matrix_geom": None,
+             "left_rail": left_rail, "right_rail": right_rail,
+             "transcript_key": None, "transcript": "", "turns": [],
+             "marker_sig": None, "rail_ys": {}, "rail_hover": None,
+             "rail_active": None, "jumping": False,
+             "agent_started_ts": 0.0, "cur_path": "",
              "host_frame": host,
              "host_hwnd": None, "hwnd": None, "process": None,
              "orig_parent": None, "orig_style": None, "orig_exstyle": None,
              "status": "未启动", "started": False, "font_size": None,
              "agent": "", "hook_state": ""}
         host.bind("<Configure>", lambda e, i=idx: self._ps_on_resize(i))
-        host.bind("<Button-1>", lambda e, i=idx: self._ps_activate(i))
+        host.bind("<Button-1>", lambda e, i=idx: self._ps_select_focus(i))
         self._ps_refresh_note_text(t, idx)
         self._ps_refresh_path_text(t, idx)
         self._ps_refresh_light(t, idx)
@@ -1864,6 +2255,59 @@ class PowerShellTerminalApp(tk.Tk):
     #   启动 claude 时用 --settings 传临时 hooks 文件（不改全局 ~/.claude/settings.json）；
     #   终端环境变量 BJZY_TERM_STATE 指向本终端状态文件，hooks 写入，本程序 500ms 轮询读取。
 
+    # 写入状态文件的 hook 脚本（由 claude/codebuddy/codex 的 hook 调用）：
+    #   stdin 收到 hook 事件 JSON；argv[1] 为映射后的状态或事件名。
+    _PS_HOOK_SCRIPT = '''import json, os, sys, time
+state_path = os.environ.get("BJZY_TERM_STATE")
+if not state_path:
+    sys.exit(0)
+event = sys.argv[1] if len(sys.argv) > 1 else ""
+raw = ""
+try:
+    if not sys.stdin.isatty():
+        raw = sys.stdin.read()
+except Exception:
+    raw = ""
+payload = {}
+if raw and raw.strip():
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        payload = {}
+if not isinstance(payload, dict):
+    payload = {}
+# 记录 claude/codebuddy 会话元数据（session_id / transcript_path），供侧边问答标记定位 JSONL
+sid = payload.get("session_id") or ""
+tpath = payload.get("transcript_path") or ""
+cwd = payload.get("cwd") or ""
+if sid or tpath:
+    try:
+        tmp = state_path + ".session.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"session_id": str(sid), "transcript_path": str(tpath),
+                       "cwd": str(cwd), "event": event, "ts": time.time()},
+                      f, ensure_ascii=False)
+        os.replace(tmp, state_path + ".session")
+    except Exception:
+        pass
+state = ""
+if event in ("working", "done", "blocked", "idle"):
+    state = event
+elif event == "notification":
+    nt = str(payload.get("notification_type") or payload.get("type") or "")
+    if nt in ("permission_prompt", "elicitation_dialog"):
+        state = "blocked"
+if not state:
+    sys.exit(0)
+try:
+    tmp = state_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(state)
+    os.replace(tmp, state_path)
+except Exception:
+    pass
+'''
+
     def _ps_hook_python(self):
         import shutil
         exe = sys.executable or ""
@@ -1895,7 +2339,8 @@ class PowerShellTerminalApp(tk.Tk):
                 with open(script, "w", encoding="utf-8") as f:
                     f.write(self._PS_HOOK_SCRIPT)
             cmd_base = '"{}" "{}"'.format(py, script)
-            event_map = [("UserPromptSubmit", "working"),
+            event_map = [("SessionStart", "session"),
+                         ("UserPromptSubmit", "working"),
                          ("PreToolUse", "working"),
                          ("PostToolUse", "working"),
                          ("PostToolUseFailure", "blocked"),
@@ -2073,6 +2518,731 @@ export const BjzyTermState = async () => {
                     self._ps_status_var.set(t["status"])
                 except Exception:
                     pass
+
+    def _ps_set_status(self, msg):
+        try:
+            self._ps_status_var.set(msg)
+        except Exception:
+            pass
+
+    def _ps_select_focus(self, idx):
+        """把 idx 设为激活终端并立即抢焦点（点击终端区域用，不重设尺寸避免抖动）。"""
+        if idx < 0 or idx >= self._ps_count:
+            return
+        self._ps_active = idx
+        self._ps_refresh_term_buttons()
+        t = self._ps_term()
+        if not t:
+            return
+        self._ps_status_var.set(t["status"])
+        if not t["started"]:
+            self._ps_start(idx)
+        else:
+            self._ps_activate(idx)
+
+    # ── 终端左右问答标记轨道（左=AI 回复 / 右=我的提问；悬停预览，点击跳转）──
+    #   每终端卡片内嵌控制台左右各一条窄轨道：刻线按轮次顺序映射到轨道高度；
+    #   数据来自 Claude/CodeBuddy JSONL 与 OpenCode SQLite 会话记录。
+
+    _PS_MARKER_MS = 1000
+
+    def _ps_marker_schedule(self):
+        job = getattr(self, "_ps_marker_job", None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._ps_marker_job = None
+        try:
+            self._ps_marker_job = self.after(self._PS_MARKER_MS,
+                                             self._ps_marker_tick)
+        except Exception:
+            self._ps_marker_job = None
+
+    def _ps_marker_tick(self):
+        self._ps_marker_job = None
+        try:
+            if getattr(self, "_ps_tab_active", False):
+                terms = getattr(self, "_ps_terminals", None) or []
+                n = min(int(getattr(self, "_ps_count", 1)), len(terms))
+                for i in range(n):
+                    try:
+                        self._ps_marker_refresh(i)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        self._ps_marker_schedule()
+
+    def _ps_resolve_transcript(self, idx):
+        """确定该终端当前对应的会话记录（claude/codebuddy JSONL）：优先 hooks 写下的 transcript_path，回退目录最新文件。"""
+        terms = getattr(self, "_ps_terminals", None) or []
+        if idx < 0 or idx >= len(terms):
+            return "", ""
+        t = terms[idx]
+        mode = t.get("agent") or ""
+        path = t.get("cur_path") or ""
+        if not path and idx < len(self._ps_paths):
+            path = self._ps_paths[idx].strip()
+        sf = t.get("state_file")
+        if sf and mode in ("claude", "codebuddy"):
+            try:
+                with open(sf + ".session", "r", encoding="utf-8") as f:
+                    info = json.load(f)
+            except Exception:
+                info = None
+            if isinstance(info, dict):
+                tp = info.get("transcript_path") or ""
+                if tp and os.path.isfile(tp):
+                    return tp, "hook"
+                sid = info.get("session_id") or ""
+                if sid and path:
+                    root = (claude_project_dir_for_path(path)
+                            if mode == "claude"
+                            else codebuddy_project_dir_for_path(path))
+                    cand = os.path.join(root, sid + ".jsonl")
+                    if os.path.isfile(cand):
+                        return cand, "hook"
+        # 普通 shell 终端（未运行 AI 工具）不显示问答标记，避免蹭到同目录别的会话
+        if mode not in ("claude", "codebuddy"):
+            return "", ""
+        if not path or not os.path.isdir(path):
+            return "", ""
+        started = float(t.get("agent_started_ts") or 0.0)
+        if mode == "codebuddy":
+            tp = find_latest_codebuddy_transcript(
+                path, min_mtime=(started - 3.0 if started else 0.0))
+        else:
+            tp = find_latest_claude_transcript(
+                path, min_mtime=(started - 3.0 if started else 0.0))
+        return tp, ("latest" if tp else "")
+
+    def _ps_turns(self, idx, force=False):
+        """读取并缓存该终端会话的 turns（按记录文件 mtime/size 判断是否变化）。"""
+        terms = getattr(self, "_ps_terminals", None) or []
+        if idx < 0 or idx >= len(terms):
+            return []
+        t = terms[idx]
+        mode = t.get("agent") or ""
+        if mode == "opencode":
+            db = opencode_db_path()
+            key_parts = []
+            for p in (db, db + "-wal"):
+                try:
+                    st = os.stat(p)
+                    key_parts.append((st.st_mtime_ns, st.st_size))
+                except Exception:
+                    key_parts.append(None)
+            key = (db, tuple(key_parts), t.get("agent_started_ts") or 0.0,
+                   t.get("cur_path") or "")
+            if not force and key == t.get("transcript_key"):
+                return t.get("turns") or []
+            path = t.get("cur_path") or ""
+            if not path and idx < len(self._ps_paths):
+                path = self._ps_paths[idx].strip()
+            started = float(t.get("agent_started_ts") or 0.0)
+            min_ms = int(started * 1000) - 3000 if started else 0
+            turns = parse_opencode_transcript(db, path, min_ms=min_ms)
+            t["transcript_key"] = key
+            t["transcript"] = db
+            t["turns"] = turns
+            return turns
+        if mode not in ("claude", "codebuddy"):
+            if t.get("turns") or t.get("transcript_key"):
+                t["transcript_key"] = None
+                t["transcript"] = ""
+                t["turns"] = []
+            return []
+        tp, _src = self._ps_resolve_transcript(idx)
+        if not tp:
+            if t.get("turns") or t.get("transcript_key"):
+                t["transcript_key"] = None
+                t["transcript"] = ""
+                t["turns"] = []
+            return []
+        try:
+            st = os.stat(tp)
+            key = (tp, st.st_mtime_ns, st.st_size)
+        except Exception:
+            key = (tp, 0, 0)
+        if not force and key == t.get("transcript_key"):
+            return t.get("turns") or []
+        if mode == "codebuddy":
+            turns = parse_codebuddy_transcript(tp)
+        else:
+            turns = parse_claude_transcript(tp)
+        t["transcript_key"] = key
+        t["transcript"] = tp
+        t["turns"] = turns
+        return turns
+
+    def _ps_marker_refresh(self, idx, force=False):
+        """会话 JSONL 有变化时重画该终端左右轨道上的标记。"""
+        terms = getattr(self, "_ps_terminals", None) or []
+        if idx < 0 or idx >= len(terms):
+            return
+        t = terms[idx]
+        turns = self._ps_turns(idx, force=force)
+        last = turns[-1] if turns else None
+        sig = (len(turns),
+               len(last.get("q") or "") if last else 0,
+               len(last.get("a") or "") if last else 0,
+               (last.get("q_time") or "") if last else "")
+        if force or sig != t.get("marker_sig"):
+            t["marker_sig"] = sig
+            for side in ("a", "q"):
+                self._ps_rail_draw(idx, side)
+
+    @staticmethod
+    def _ps_rail(t, side):
+        return t.get("left_rail" if side == "a" else "right_rail")
+
+    @staticmethod
+    def _ps_rail_ys(rail, n):
+        """把 n 条标记按顺序均匀映射到轨道高度上（上下各留一点边距）。"""
+        try:
+            h = max(1, int(rail.winfo_height()))
+        except Exception:
+            h = 1
+        top, bot = 8.0, max(8.0, h - 8.0)
+        if n <= 0:
+            return []
+        if n == 1:
+            return [(top + bot) / 2.0]
+        span = bot - top
+        return [top + span * i / (n - 1) for i in range(n)]
+
+    def _ps_rail_draw(self, idx, side):
+        terms = getattr(self, "_ps_terminals", None) or []
+        if idx < 0 or idx >= len(terms):
+            return
+        t = terms[idx]
+        rail = self._ps_rail(t, side)
+        if rail is None:
+            return
+        try:
+            rail.delete("all")
+            w = max(2, int(rail.winfo_width()))
+        except Exception:
+            return
+        turns = t.get("turns") or []
+        ys = self._ps_rail_ys(rail, len(turns))
+        t.setdefault("rail_ys", {})[side] = ys
+        hover = t.get("rail_hover")
+        active = t.get("rail_active")
+        base = ACCENT if side == "a" else GREEN
+        try:
+            for i, y in enumerate(ys):
+                hot = (hover == (side, i))
+                act = (active == (side, i))
+                col = TEXT if hot else base
+                wd = 4 if hot else (3 if act else 2)
+                if side == "a":     # 左侧轨道：刻线靠右（贴近终端）
+                    x1 = max(1, 3 if hot else 5)
+                    x2 = max(x1 + 2, w - 2)
+                else:               # 右侧轨道：刻线靠左
+                    x1 = 2
+                    x2 = min(w - 1, w - 3 if hot else w - 5)
+                    if x2 <= x1:
+                        x2 = x1 + 2
+                rail.create_line(x1, y, x2, y, fill=col, width=wd,
+                                 capstyle=tk.ROUND)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _ps_rail_hit(t, side, y):
+        ys = (t.get("rail_ys") or {}).get(side) or []
+        if not ys:
+            return None
+        best_i, best_d = None, 1e9
+        for i, yy in enumerate(ys):
+            d = abs(y - yy)
+            if d < best_d:
+                best_i, best_d = i, d
+        return best_i if best_d <= 6.0 else None
+
+    def _ps_rail_hover(self, idx, side, event):
+        terms = getattr(self, "_ps_terminals", None) or []
+        if idx < 0 or idx >= len(terms):
+            return
+        t = terms[idx]
+        hit = self._ps_rail_hit(t, side, int(event.y))
+        cur = t.get("rail_hover")
+        nxt = (side, hit) if hit is not None else None
+        if nxt == cur:
+            return
+        t["rail_hover"] = nxt
+        self._ps_rail_draw(idx, side)
+        if nxt is None:
+            self._ps_rail_hide_tip()
+        else:
+            self._ps_rail_show_tip(idx, side, hit)
+
+    def _ps_rail_leave(self, idx, side):
+        terms = getattr(self, "_ps_terminals", None) or []
+        if idx < 0 or idx >= len(terms):
+            return
+        t = terms[idx]
+        if t.get("rail_hover") is not None:
+            t["rail_hover"] = None
+            self._ps_rail_draw(idx, side)
+        self._ps_rail_hide_tip()
+
+    def _ps_rail_hide_tip(self):
+        tip = getattr(self, "_ps_marker_tip", None)
+        self._ps_marker_tip = None
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _ps_marker_preview(text, limit=180):
+        s = re.sub(r"\s+", " ", (text or "")).strip()
+        if len(s) > limit:
+            s = s[:limit].rstrip() + "…"
+        return s or "（空）"
+
+    @staticmethod
+    def _ps_agent_label(t):
+        return {"claude": "Claude", "codebuddy": "CodeBuddy",
+                "opencode": "OpenCode", "codex": "Codex"}.get(
+                    (t or {}).get("agent") or "", "AI")
+
+    def _ps_rail_show_tip(self, idx, side, ti):
+        terms = getattr(self, "_ps_terminals", None) or []
+        if idx < 0 or idx >= len(terms):
+            return
+        t = terms[idx]
+        turns = t.get("turns") or []
+        if ti < 0 or ti >= len(turns):
+            return
+        turn = turns[ti]
+        if side == "a":
+            title = f"🤖 {self._ps_agent_label(t)} 回复 · 第 {ti + 1} 轮"
+            tm = turn.get("a_time") or ""
+            body = self._ps_marker_preview(turn.get("a"))
+        else:
+            title = f"🙋 我的提问 · 第 {ti + 1} 问"
+            tm = turn.get("q_time") or ""
+            body = self._ps_marker_preview(turn.get("q"))
+        if tm:
+            title += f"  {tm}"
+        self._ps_rail_hide_tip()
+        try:
+            tip = tk.Toplevel(self)
+            tip.withdraw()
+            tip.overrideredirect(True)
+            try:
+                tip.attributes("-topmost", True)
+            except Exception:
+                pass
+            frm = tk.Frame(tip, bg=PANEL, highlightbackground=ACCENT,
+                           highlightthickness=1)
+            frm.pack(fill=tk.BOTH, expand=True)
+            tk.Label(frm, text=title, bg=PANEL, fg=ACCENT, anchor="w",
+                     justify=tk.LEFT,
+                     font=("Microsoft YaHei UI", 9, "bold")).pack(
+                fill=tk.X, padx=8, pady=(6, 2))
+            tk.Label(frm, text=body, bg=PANEL, fg=TEXT, anchor="w",
+                     justify=tk.LEFT, wraplength=340,
+                     font=("Microsoft YaHei UI", 9)).pack(
+                fill=tk.X, padx=8, pady=(0, 2))
+            tk.Label(frm, text="点击跳转到终端对应位置", bg=PANEL, fg=DIM,
+                     anchor="w", font=("Microsoft YaHei UI", 8)).pack(
+                fill=tk.X, padx=8, pady=(0, 5))
+            px, py = self.winfo_pointerxy()
+            tip.update_idletasks()
+            tw, th = tip.winfo_reqwidth(), tip.winfo_reqheight()
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            x = px + 16
+            if x + tw > sw - 4:
+                x = max(4, px - tw - 16)
+            y = py + 12
+            if y + th > sh - 4:
+                y = max(4, py - th - 12)
+            tip.geometry(f"+{int(x)}+{int(y)}")
+            tip.deiconify()
+            self._ps_marker_tip = tip
+        except Exception:
+            pass
+
+    def _ps_rail_click(self, idx, side, event):
+        terms = getattr(self, "_ps_terminals", None) or []
+        if idx < 0 or idx >= len(terms):
+            return
+        t = terms[idx]
+        hit = self._ps_rail_hit(t, side, int(event.y))
+        if hit is None:
+            return
+        self._ps_rail_hide_tip()
+        t["rail_active"] = (side, hit)
+        self._ps_rail_draw(idx, side)
+        self._ps_marker_jump(idx, side, hit)
+
+    # ── 标记点击跳转（Windows 控制台：读屏 + 注入翻页键 / 回滚缓冲定位）──
+
+    @staticmethod
+    def _pane_prompt_block(lines, norms, i):
+        """提示符行 + 其后（最多3行）非提示符续行拼成的归一化块，避免串到下一轮提问。"""
+        cand = norms[i]
+        for j in range(i + 1, min(len(lines), i + 4)):
+            if _pane_is_prompt_line(lines[j]):
+                break
+            cand += norms[j]
+        return cand
+
+    @classmethod
+    def _pane_contains(cls, cap_raw, side, sig):
+        if not cap_raw or not sig:
+            return False
+        lines = cap_raw.splitlines()
+        if side == "q":
+            norms = [_qa_match_norm(ln) for ln in lines]
+            for i, ln in enumerate(lines):
+                if _pane_is_prompt_line(ln):
+                    cand = cls._pane_prompt_block(lines, norms, i)
+                    if sig in cand:
+                        return True
+        return sig in _qa_match_norm(cap_raw)
+
+    @classmethod
+    def _pane_match_row(cls, cap_raw, side, sig):
+        lines = cap_raw.splitlines()
+        if side == "q":
+            norms = [_qa_match_norm(ln) for ln in lines]
+            for i, ln in enumerate(lines):
+                if _pane_is_prompt_line(ln):
+                    cand = cls._pane_prompt_block(lines, norms, i)
+                    if sig and sig in cand:
+                        return i
+        acc = []
+        total = 0
+        for ln in lines:
+            l = len(_qa_match_norm(ln))
+            acc.append((total, total + l))
+            total += l
+        full = "".join(_qa_match_norm(ln) for ln in lines)
+        pos = full.find(sig)
+        if pos < 0:
+            return -1
+        for i, (lo, hi) in enumerate(acc):
+            if lo <= pos < hi or (lo == hi and pos == lo):
+                return i
+        return -1
+
+    def _ps_console_read_window(self, idx):
+        """读取该终端当前可见窗口文本（失败/非 Windows 返回 None）。"""
+        if os.name != "nt":
+            return None
+        t = self._ps_term(idx)
+        if not t or not t.get("hwnd"):
+            return None
+        k32 = self._ps_console_api()
+        hin = hout = None
+        try:
+            hin, hout = self._ps_attach_console(idx)
+            if not hout:
+                return None
+            csbi = _CONSOLE_SCREEN_BUFFER_INFO()
+            if not k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(csbi)):
+                return None
+            left = max(0, int(csbi.srWindow.Left))
+            top = max(0, int(csbi.srWindow.Top))
+            right = min(int(csbi.dwSize.X) - 1, int(csbi.srWindow.Right))
+            bottom = min(int(csbi.dwSize.Y) - 1, int(csbi.srWindow.Bottom))
+            if right < left or bottom < top:
+                return ""
+            width = right - left + 1
+            buf = ctypes.create_unicode_buffer(width + 1)
+            nread = wintypes.DWORD(0)
+            lines = []
+            for y in range(top, bottom + 1):
+                coord = _PS_COORD(left, y)
+                ok = k32.ReadConsoleOutputCharacterW(
+                    hout, ctypes.cast(buf, ctypes.c_void_p), width,
+                    coord, ctypes.byref(nread))
+                if not ok:
+                    lines.append("")
+                    continue
+                s = buf.value[:nread.value] if nread.value else ""
+                lines.append(s.rstrip())
+            return "\n".join(lines)
+        except Exception:
+            return None
+        finally:
+            try:
+                if hin:
+                    k32.CloseHandle(hin)
+                if hout:
+                    k32.CloseHandle(hout)
+            except Exception:
+                pass
+            try:
+                self._ps_detach_console()
+            except Exception:
+                pass
+
+    def _ps_console_send_key(self, idx, vk, ctrl=False):
+        """向终端注入一个按键（keydown+keyup）；用于翻页键驱动 TUI 滚动。"""
+        if os.name != "nt":
+            return False
+        t = self._ps_term(idx)
+        if not t or not t.get("hwnd"):
+            return False
+        k32 = self._ps_console_api()
+        hin = hout = None
+        try:
+            hin, hout = self._ps_attach_console(idx)
+            if not hin:
+                return False
+            recs = []
+            for down in (True, False):
+                r = _INPUT_RECORD()
+                r.EventType = 0x0001
+                ke = r.KeyEvent
+                ke.bKeyDown = down
+                ke.wRepeatCount = 1
+                ke.wVirtualKeyCode = int(vk)
+                ke.wVirtualScanCode = 0
+                ke.UnicodeChar = "\x00"
+                ke.dwControlKeyState = 0x0008 if ctrl else 0
+                recs.append(r)
+            arr = (_INPUT_RECORD * len(recs))(*recs)
+            written = wintypes.DWORD()
+            return bool(k32.WriteConsoleInputW(
+                hin, arr, len(recs), ctypes.byref(written)))
+        except Exception:
+            return False
+        finally:
+            try:
+                if hin:
+                    k32.CloseHandle(hin)
+                if hout:
+                    k32.CloseHandle(hout)
+            except Exception:
+                pass
+            try:
+                self._ps_detach_console()
+            except Exception:
+                pass
+
+    def _ps_console_jump_buffer(self, idx, side, sig):
+        """在控制台回滚缓冲（含历史行）里找签名并直接把窗口滚到该行。
+        适用于非 alt-screen 的命令行 AI（如 CodeBuddy）。返回 True 表示找到并已滚动。"""
+        if os.name != "nt" or not sig:
+            return False
+        t = self._ps_term(idx)
+        if not t or not t.get("hwnd"):
+            return False
+        k32 = self._ps_console_api()
+        hin = hout = None
+        try:
+            hin, hout = self._ps_attach_console(idx)
+            if not hout:
+                return False
+            csbi = _CONSOLE_SCREEN_BUFFER_INFO()
+            if not k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(csbi)):
+                return False
+            width = max(1, int(csbi.dwSize.X))
+            total_rows = max(1, int(csbi.dwSize.Y))
+            buf = ctypes.create_unicode_buffer(width + 1)
+            nread = wintypes.DWORD(0)
+            lines = []
+            for y in range(total_rows):
+                coord = _PS_COORD(0, y)
+                ok = k32.ReadConsoleOutputCharacterW(
+                    hout, ctypes.cast(buf, ctypes.c_void_p), width,
+                    coord, ctypes.byref(nread))
+                if not ok:
+                    lines.append("")
+                    continue
+                s = buf.value[:nread.value] if nread.value else ""
+                lines.append(s.rstrip())
+            target = -1
+            if side == "q":
+                norms = [_qa_match_norm(ln) for ln in lines]
+                for i, ln in enumerate(lines):
+                    if _pane_is_prompt_line(ln):
+                        cand = self._pane_prompt_block(lines, norms, i)
+                        if sig in cand:
+                            target = i
+                            break
+            if target < 0:
+                target = self._pane_match_row("\n".join(lines), "a", sig)
+            if target < 0:
+                return False
+            win_h = max(1, int(csbi.srWindow.Bottom) - int(csbi.srWindow.Top) + 1)
+            max_top = max(0, total_rows - win_h)
+            new_top = max(0, min(max_top, target - 2))
+            rect = _SMALL_RECT()
+            rect.Left = csbi.srWindow.Left
+            rect.Right = csbi.srWindow.Right
+            rect.Top = new_top
+            rect.Bottom = new_top + win_h - 1
+            return bool(k32.SetConsoleWindowInfo(hout, True, ctypes.byref(rect)))
+        except Exception:
+            return False
+        finally:
+            try:
+                if hin:
+                    k32.CloseHandle(hin)
+                if hout:
+                    k32.CloseHandle(hout)
+            except Exception:
+                pass
+            try:
+                self._ps_detach_console()
+            except Exception:
+                pass
+
+    def _ps_jump_finish(self, idx, ti, label, ok, t):
+        if t is not None:
+            t["jumping"] = False
+        if ok:
+            self._ps_set_status(f"✅ 已跳转到第 {ti + 1} 轮 · {label}")
+        else:
+            self._ps_set_status(
+                f"⚠ 未在终端里找到第 {ti + 1} 轮 · {label}（可能已滚出滚动缓存或仍在输出）")
+
+    def _ps_jump_step(self, idx, side, ti, label, candidates, st):
+        """异步单步：读屏 → 命中则可选对齐，否则 Ctrl+Home/PageDown 逐页扫描。"""
+        t = self._ps_term(idx)
+        if not t or not t.get("hwnd"):
+            self._ps_jump_finish(idx, ti, label, False, t)
+            return
+        ci = st["ci"]
+        if ci >= len(candidates):
+            self._ps_jump_finish(idx, ti, label, False, t)
+            return
+        c_side, sig = candidates[ci]
+        phase = st["phase"]
+        if phase == "home_wait":
+            st["phase"] = "scan"
+            self.after(25, lambda: self._ps_jump_step(
+                idx, side, ti, label, candidates, st))
+            return
+        if phase == "align_wait":
+            raw = self._ps_console_read_window(idx) or ""
+            if not self._pane_contains(raw, c_side, sig):
+                self._ps_console_send_key(idx, 0x21)  # PageUp 回退
+            self._ps_jump_finish(idx, ti, label, True, t)
+            return
+        raw = self._ps_console_read_window(idx)
+        if raw is None:
+            self._ps_jump_finish(idx, ti, label, False, t)
+            return
+        if self._pane_contains(raw, c_side, sig):
+            try:
+                row = self._pane_match_row(raw, c_side, sig)
+                if row >= 15 and len(raw.splitlines()) >= 26:
+                    self._ps_console_send_key(idx, 0x22)  # PageDown
+                    st["phase"] = "align_wait"
+                    self.after(30, lambda: self._ps_jump_step(
+                        idx, side, ti, label, candidates, st))
+                    return
+            except Exception:
+                pass
+            self._ps_jump_finish(idx, ti, label, True, t)
+            return
+        if phase == "initial":
+            st["phase"] = "scan"
+            st["prev"] = None
+            st["tries"] = 0
+            self._ps_console_send_key(idx, 0x24, ctrl=True)  # Ctrl+Home 滚回顶部
+            self.after(70, lambda: self._ps_jump_step(
+                idx, side, ti, label, candidates, st))
+            return
+        # scan
+        if st.get("prev") is not None and raw == st.get("prev"):
+            # 本候选扫到底：换下一个候选
+            st["ci"] += 1
+            st["phase"] = "initial"
+            st["prev"] = None
+            st["tries"] = 0
+            if st["ci"] < len(candidates):
+                self._ps_console_send_key(idx, 0x24, ctrl=True)
+                self.after(70, lambda: self._ps_jump_step(
+                    idx, side, ti, label, candidates, st))
+            else:
+                self._ps_jump_finish(idx, ti, label, False, t)
+            return
+        st["prev"] = raw
+        st["tries"] += 1
+        if st["tries"] > 500:
+            st["ci"] += 1
+            st["phase"] = "initial"
+            st["prev"] = None
+            st["tries"] = 0
+            if st["ci"] < len(candidates):
+                self.after(10, lambda: self._ps_jump_step(
+                    idx, side, ti, label, candidates, st))
+            else:
+                self._ps_jump_finish(idx, ti, label, False, t)
+            return
+        self._ps_console_send_key(idx, 0x22)  # PageDown
+        self.after(25, lambda: self._ps_jump_step(
+            idx, side, ti, label, candidates, st))
+
+    def _ps_marker_jump(self, idx, side, ti):
+        """点击标记：把终端滚动到第 ti 轮对应位置。"""
+        terms = getattr(self, "_ps_terminals", None) or []
+        if idx < 0 or idx >= len(terms):
+            return
+        t = terms[idx]
+        if not t.get("hwnd"):
+            self._ps_set_status("⚠ 该终端尚未启动，无法跳转")
+            return
+        if t.get("jumping"):
+            return
+        if os.name != "nt":
+            self._ps_set_status("⚠ 标记跳转仅支持 Windows 嵌入控制台")
+            return
+        turns = self._ps_turns(idx, force=True)
+        if ti < 0 or ti >= len(turns):
+            return
+        self._ps_marker_refresh(idx, force=True)
+        turn = turns[ti]
+        candidates = []
+        if side == "q":
+            sig = _qa_match_norm(turn.get("q") or "")[:20]
+            if sig:
+                candidates.append(("q", sig))
+        else:
+            sig_a = _qa_match_norm(turn.get("a") or "")[:14]
+            sig_q = _qa_match_norm(turn.get("q") or "")[:20]
+            if len(sig_a) >= 4:
+                candidates.append(("a", sig_a))
+            if sig_q:
+                candidates.append(("q", sig_q))   # 回退：按本轮提问定位
+        if not candidates:
+            self._ps_set_status(f"⚠ 第 {ti + 1} 轮没有可定位的文字")
+            return
+        label = (f"{self._ps_agent_label(t)} 回复"
+                 if side == "a" else "我的提问")
+        mode = t.get("agent") or ""
+        t["jumping"] = True
+        self._ps_set_status(f"🔎 正在跳转到第 {ti + 1} 轮 · {label}…")
+        if mode == "codebuddy":
+            ok = False
+            try:
+                sig = _qa_match_norm(turn.get("q") if side == "q" else turn.get("a"))
+                sig = sig[:20 if side == "q" else 14]
+                if sig:
+                    ok = self._ps_console_jump_buffer(idx, side, sig)
+                if not ok and side == "a":
+                    sig_q = _qa_match_norm(turn.get("q") or "")[:20]
+                    if sig_q:
+                        ok = self._ps_console_jump_buffer(idx, "q", sig_q)
+            except Exception:
+                ok = False
+            self._ps_jump_finish(idx, ti, label, ok, t)
+            return
+        st = {"ci": 0, "phase": "initial", "prev": None, "tries": 0}
+        self._ps_jump_step(idx, side, ti, label, candidates, st)
 
     _PS_PATH_DISPLAY_MAX = 24
     _PS_PATH_LABEL_WIDTH = 28
@@ -2613,6 +3783,13 @@ export const BjzyTermState = async () => {
             pass
         t["state_file"] = sf
         t["hook_state"] = ""
+        # 新会话：清掉上一轮 hook 写下的会话定位文件，重新开始记录
+        try:
+            sess_f = sf + ".session"
+            if os.path.exists(sess_f):
+                os.remove(sess_f)
+        except Exception:
+            pass
         env = _env_with_cli_path(dict(os.environ))
         env["BJZY_TERM_STATE"] = sf
         agent = ("claude" if run_claude else
@@ -2620,6 +3797,20 @@ export const BjzyTermState = async () => {
         if agent not in ("", "claude", "codebuddy", "codex", "opencode"):
             agent = ""
         t["agent"] = agent
+        t["cur_path"] = cwd
+        t["agent_started_ts"] = time.time() if agent else 0.0
+        t["transcript_key"] = None
+        t["transcript"] = ""
+        t["turns"] = []
+        t["marker_sig"] = None
+        t["rail_ys"] = {}
+        t["rail_hover"] = None
+        t["rail_active"] = None
+        for _side in ("a", "q"):
+            try:
+                self._ps_rail_draw(idx, _side)
+            except Exception:
+                pass
         if agent == "opencode":
             pp = self._ps_opencode_plugin_path()
             if pp:
@@ -2857,66 +4048,129 @@ export const BjzyTermState = async () => {
                 return
             cw = int(font.dwFontSize.X) or max(1, int(font.dwFontSize.Y) // 2) or 8
             ch = int(font.dwFontSize.Y) or 16
-            # 用宿主 Frame 的 client 尺寸（稳定），非 conhost 自身——后者 SetWindowPos
-            # 后异步更新，立即读会拿到旧的过大值导致缓冲反被撑大。
             fr = wintypes.RECT()
             user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr))
             client_w = fr.right - fr.left
             client_h = fr.bottom - fr.top
             if client_w <= 0 or client_h <= 0:
                 return
-            # 缓冲高于窗口时 conhost 自绘竖向滚动条，占掉一部分宽度
-            vscroll = user32.GetSystemMetrics(2) or 17  # SM_CXVSCROLL
-            avail_w = max(1, client_w - vscroll)
-            cols = max(1, avail_w // cw)
+            # 优先用 conhost 自身的 client 尺寸（已排除竖向滚动条）算列/行；
+            # 旧代码用「宿主宽 - 猜测的17px滚动条」在滚动条实际宽度/缩放取整不一致时
+            # 会多算 1 列：SetConsoleWindowInfo 后 conhost 又扩回该列 → 缩缓冲失败并
+            # 每秒循环报「缩缓冲宽失败/缓冲宽未同步」。SetWindowPos 已同步生效（历史
+            # ps_fix_test 实证 clientW=363=380-17），读不到时才回退宿主尺寸。
+            cr = wintypes.RECT()
+            user32.GetClientRect(t["hwnd"], ctypes.byref(cr))
+            cc_w = cr.right - cr.left
+            if cc_w > 0:
+                cols = max(1, cc_w // cw)
+            else:
+                vscroll = user32.GetSystemMetrics(2) or 17  # SM_CXVSCROLL
+                cols = max(1, max(1, client_w - vscroll) // cw)
             rows = max(1, client_h // ch)
             csbi = _CONSOLE_SCREEN_BUFFER_INFO()
             if not k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(csbi)):
                 return
             old_w = int(csbi.dwSize.X)
             old_h = int(csbi.dwSize.Y)
+            # 控制台窗口字符尺寸有硬上限 dwMaximumWindowSize（受字体×宿主/屏幕约束）。
+            # 嵌入后 conhost 窗口像素会漂移超出宿主 Frame，按漂移后 client 算出的
+            # cols/rows 可能超过上限 → SetConsoleWindowInfo 报 ERROR_INVALID_PARAMETER(87)
+            # → 窗口没收成功 → 缓冲宽也缩不下来 → guard 每秒刷「缓冲宽未同步」。
+            # 先钳到上限（缓冲本身不受此限，只限窗口）。
+            max_cols = int(csbi.dwMaximumWindowSize.X)
+            max_rows = int(csbi.dwMaximumWindowSize.Y)
+            if max_cols > 0:
+                cols = min(cols, max_cols)
+            if max_rows > 0:
+                rows = min(rows, max_rows)
+            cols = max(1, cols)
+            rows = max(1, rows)
             new_h = max(old_h, rows)   # 高度保留回滚历史
             # 扩大方向先扩缓冲（缓冲必须能容纳窗口），缩小方向先缩窗口再缩缓冲。
             # 注意：Claude Code 等 TUI 用缓冲区宽度(dwSize.X)当"终端列数"渲染；
             # 这里必须把缓冲宽压到和可见窗口一致，否则长行会溢出到右边被相邻终端盖住。
             if cols > old_w or new_h > old_h:
-                k32.SetConsoleScreenBufferSize(hout, _PS_COORD(max(cols, old_w), new_h))
+                ok_exp = k32.SetConsoleScreenBufferSize(
+                    hout, _PS_COORD(max(cols, old_w), new_h))
+                if not ok_exp:
+                    self._ps_fit_warn(
+                        t, f"expand_fail got={old_w} want={cols} err={k32.GetLastError()}",
+                        f"[PS] 扩缓冲失败 want_cols={cols} old_w={old_w} rows={rows} "
+                        f"err={k32.GetLastError()}")
+
+            def _clamp_cursor():
+                sc = _CONSOLE_SCREEN_BUFFER_INFO()
+                if not k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(sc)):
+                    return int(csbi.dwCursorPosition.Y)
+                cx = int(sc.dwCursorPosition.X)
+                cy = int(sc.dwCursorPosition.Y)
+                if cx >= cols or cy >= new_h:
+                    cx = min(cx, max(0, cols - 1))
+                    cy = min(cy, max(0, new_h - 1))
+                    k32.SetConsoleCursorPosition(hout, _PS_COORD(cx, cy))
+                return cy
+
             # 缩缓冲前先把光标收进目标范围：Claude 等 TUI 画满宽行后光标会停在
             # 第 cols 列（== 新缓冲宽，越界），直接 SetConsoleScreenBufferSize 会失败
             # → 缓冲宽永远缩不小 → 长行不换行溢出。
-            cur_x = int(csbi.dwCursorPosition.X)
-            cur_y = int(csbi.dwCursorPosition.Y)
-            if cur_x >= cols or cur_y >= new_h:
-                k32.SetConsoleCursorPosition(
-                    hout, _PS_COORD(min(cur_x, max(0, cols - 1)),
-                                    min(cur_y, max(0, new_h - 1))))
+            cursor_y = _clamp_cursor()
             # 以「光标」为锚，而非旧 srWindow.Bottom：窗口要长大时（rows > 当前窗口行数），
             # 锚在旧 Bottom 会把窗口钉死在旧行数 → 只填上半部分。光标贴窗口底部（正常终端
             # 体验），上方缓冲不足则从顶部铺满。
-            cursor_y = int(csbi.dwCursorPosition.Y)
             new_top = max(0, cursor_y - rows + 1)
             new_bottom = min(new_top + rows - 1, new_h - 1)
             new_top = max(0, new_bottom - rows + 1)
             winrect = _SMALL_RECT(0, new_top, cols - 1, new_bottom)
             ok_win = k32.SetConsoleWindowInfo(hout, True, ctypes.byref(winrect))
             if not ok_win:
-                print(f"[PS] SetConsoleWindowInfo 失败 cols={cols} rows={rows}")
+                self._ps_fit_warn(
+                    t, f"win_fail cols={cols} rows={rows} err={k32.GetLastError()}",
+                    f"[PS] SetConsoleWindowInfo 失败 cols={cols} rows={rows} "
+                    f"err={k32.GetLastError()}")
             if cols < old_w:
                 ok_buf = k32.SetConsoleScreenBufferSize(hout, _PS_COORD(cols, new_h))
-                if not ok_buf:
-                    # 缩缓冲失败（窗口可能仍宽于目标列）：再收一次 srWindow 后重试
+                # 活跃 TUI（如 OpenCode 的界面刷新）可能在两次调用之间把光标重新写到
+                # 第 cols 列，导致缩缓冲失败；快速收光标 + 重收 srWindow 重试数次。
+                tries = 0
+                while not ok_buf and tries < 12:
+                    tries += 1
+                    _clamp_cursor()
                     k32.SetConsoleWindowInfo(hout, True, ctypes.byref(
                         _SMALL_RECT(0, new_top, cols - 1, new_bottom)))
-                    ok_buf = k32.SetConsoleScreenBufferSize(hout, _PS_COORD(cols, new_h))
+                    ok_buf = k32.SetConsoleScreenBufferSize(
+                        hout, _PS_COORD(cols, new_h))
+                    if not ok_buf:
+                        time.sleep(0.004)
                 if not ok_buf:
-                    print(f"[PS] 缩缓冲宽失败 want_cols={cols} old_w={old_w}")
+                    cur = _CONSOLE_SCREEN_BUFFER_INFO()
+                    k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(cur))
+                    detail = (f"want_cols={cols} old_w={old_w} rows={rows} "
+                              f"max={int(csbi.dwMaximumWindowSize.X)}x"
+                              f"{int(csbi.dwMaximumWindowSize.Y)} "
+                              f"win={int(cur.srWindow.Left)}-"
+                              f"{int(cur.srWindow.Right)} "
+                              f"cursor={int(cur.dwCursorPosition.X)},"
+                              f"{int(cur.dwCursorPosition.Y)} "
+                              f"err={k32.GetLastError()}")
+                    self._ps_fit_warn(
+                        t, f"shrink_fail {detail}",
+                        f"[PS] 缩缓冲宽失败 {detail}")
             t["buf_cols"] = cols
             csbi2 = _CONSOLE_SCREEN_BUFFER_INFO()
             if k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(csbi2)):
                 got_w = int(csbi2.dwSize.X)
                 vis_w = int(csbi2.srWindow.Right) - int(csbi2.srWindow.Left) + 1
                 if got_w != cols or vis_w != cols:
-                    print(f"[PS] 缓冲宽未同步 got_buf={got_w} vis={vis_w} want={cols}")
+                    detail = (f"got_buf={got_w} vis={vis_w} want={cols} "
+                              f"sr={int(csbi2.srWindow.Left)}-"
+                              f"{int(csbi2.srWindow.Right)} "
+                              f"max={int(csbi2.dwMaximumWindowSize.X)}")
+                    self._ps_fit_warn(
+                        t, f"unsync {detail}",
+                        f"[PS] 缓冲宽未同步 {detail}")
+                else:
+                    t["_fit_warn_key"] = ""
         except Exception as e:
             print(f"[PS] 同步控制台窗口失败: {e}")
         finally:
@@ -2928,6 +4182,17 @@ export const BjzyTermState = async () => {
 
     def _ps_on_resize(self, idx):
         self._ps_resize(idx)
+
+    @staticmethod
+    def _ps_fit_warn(t, key, msg):
+        """同一终端同一种失败状态只报一次，避免 guard 每秒巡检刷屏。"""
+        try:
+            if t.get("_fit_warn_key") == key:
+                return
+            t["_fit_warn_key"] = key
+        except Exception:
+            pass
+        print(msg)
 
     def _ps_buffer_guard_schedule(self):
         try:
@@ -2961,16 +4226,29 @@ export const BjzyTermState = async () => {
                         if not k32.GetCurrentConsoleFontEx(hout, False, ctypes.byref(font)):
                             continue
                         cw = int(font.dwFontSize.X) or max(1, int(font.dwFontSize.Y) // 2) or 8
-                        fr = wintypes.RECT()
-                        user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr))
-                        client_w = fr.right - fr.left
-                        if client_w < 20:
-                            continue
-                        vscroll = user32.GetSystemMetrics(2) or 17
-                        want_cols = max(1, max(1, client_w - vscroll) // cw)
+                        # 与 _ps_fit_buffer 同口径：优先用 conhost 自身 client 宽（已扣除
+                        # 滚动条），读不到才回退宿主宽 - 17。
+                        cr = wintypes.RECT()
+                        user32.GetClientRect(t["hwnd"], ctypes.byref(cr))
+                        cc_w = cr.right - cr.left
+                        if cc_w >= 20:
+                            want_cols = max(1, cc_w // cw)
+                        else:
+                            fr = wintypes.RECT()
+                            user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr))
+                            client_w = fr.right - fr.left
+                            if client_w < 20:
+                                continue
+                            vscroll = user32.GetSystemMetrics(2) or 17
+                            want_cols = max(1, max(1, client_w - vscroll) // cw)
                         csbi = _CONSOLE_SCREEN_BUFFER_INFO()
                         if not k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(csbi)):
                             continue
+                        # 与 _ps_fit_buffer 同口径：want_cols 也钳到窗口上限，否则
+                        # fit 已把缓冲收在上限、guard 仍拿未钳值比对 → 每秒误触发重 fit。
+                        max_cols = int(csbi.dwMaximumWindowSize.X)
+                        if max_cols > 0:
+                            want_cols = min(want_cols, max_cols)
                         buf_w = int(csbi.dwSize.X)
                         win_w = int(csbi.srWindow.Right) - int(csbi.srWindow.Left) + 1
                         if abs(buf_w - want_cols) > 1 or abs(win_w - want_cols) > 1:
@@ -3071,6 +4349,10 @@ export const BjzyTermState = async () => {
             wintypes.HANDLE, ctypes.POINTER(_INPUT_RECORD), wintypes.DWORD,
             ctypes.POINTER(wintypes.DWORD)]
         k32.WriteConsoleInputW.restype = wintypes.BOOL
+        k32.ReadConsoleOutputCharacterW.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, _PS_COORD,
+            ctypes.POINTER(wintypes.DWORD)]
+        k32.ReadConsoleOutputCharacterW.restype = wintypes.BOOL
         k32.GetConsoleScreenBufferInfo.argtypes = [
             wintypes.HANDLE, ctypes.POINTER(_CONSOLE_SCREEN_BUFFER_INFO)]
         k32.GetConsoleScreenBufferInfo.restype = wintypes.BOOL
@@ -4134,6 +5416,10 @@ export const BjzyTermState = async () => {
         self._ps_hook_callback = HOOKPROC(self._ps_low_level_key_proc)
         self._ps_hook_handle = user32.SetWindowsHookExW(
             13, self._ps_hook_callback, k32.GetModuleHandleW(None), 0)  # WH_KEYBOARD_LL
+        # 鼠标钩子：点进任一已嵌入终端窗口 → 激活该终端并交还键盘焦点
+        self._ps_mouse_hook_callback = HOOKPROC(self._ps_low_level_mouse_proc)
+        self._ps_mouse_hook_handle = user32.SetWindowsHookExW(
+            14, self._ps_mouse_hook_callback, k32.GetModuleHandleW(None), 0)  # WH_MOUSE_LL
         self._ps_hook_thread_id = k32.GetCurrentThreadId()
         msg = _MSG()
         while self._ps_hook_alive:
@@ -4145,6 +5431,9 @@ export const BjzyTermState = async () => {
         if self._ps_hook_handle:
             user32.UnhookWindowsHookEx(self._ps_hook_handle)
             self._ps_hook_handle = None
+        if self._ps_mouse_hook_handle:
+            user32.UnhookWindowsHookEx(self._ps_mouse_hook_handle)
+            self._ps_mouse_hook_handle = None
 
     def _ps_low_level_key_proc(self, nCode, wParam, lParam):
         if nCode == 0:  # HC_ACTION
@@ -4164,6 +5453,17 @@ export const BjzyTermState = async () => {
         return self._get_user32().CallNextHookEx(
             self._ps_hook_handle, nCode, wParam, lParam)
 
+    def _ps_low_level_mouse_proc(self, nCode, wParam, lParam):
+        """全局鼠标钩子：只记录左键按下时的屏幕坐标，主线程轮询判断落在哪个终端。"""
+        if nCode == 0 and wParam == 0x0201:  # HC_ACTION, WM_LBUTTONDOWN
+            try:
+                ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                self._ps_click_pt = (int(ms.pt_x), int(ms.pt_y))
+            except Exception:
+                pass
+        return self._get_user32().CallNextHookEx(
+            self._ps_mouse_hook_handle, nCode, wParam, lParam)
+
     def _ps_hook_should_handle(self):
         """仅当主窗口前台 + PowerShell 页签可见 + 存在已嵌入终端时才拦截。"""
         if not any(t["hwnd"] for t in self._ps_terminals):
@@ -4179,13 +5479,74 @@ export const BjzyTermState = async () => {
             return False
 
     def _ps_poll_paste(self):
-        """主线程轮询钩子置位的粘贴请求，消费后执行粘贴。"""
+        """主线程轮询钩子置位的粘贴请求 / 终端点击请求，消费后执行。"""
         if getattr(self, "_ps_paste_requested", False):
             self._ps_paste_requested = False
             if self._ps_tab_active and any(
                     t["hwnd"] for t in self._ps_terminals):
                 self._ps_paste_clipboard()
+        pt = getattr(self, "_ps_click_pt", None)
+        if pt is not None:
+            self._ps_click_pt = None
+            if getattr(self, "_ps_tab_active", False):
+                self._ps_handle_terminal_click(pt)
         self.after(60, self._ps_poll_paste)
+
+    def _ps_handle_terminal_click(self, pt):
+        """点在某个已嵌入终端窗口内 → 激活该终端（更新顶部标签高亮）并把键盘
+        焦点交给它的控制台；这样无需先点顶部「终端 N」按钮即可直接打字。"""
+        try:
+            px, py = pt
+            user32 = self._get_user32()
+            top = getattr(self, "_ps_toplevel_hwnd", None)
+            if top and int(user32.GetForegroundWindow() or 0) != int(top):
+                return
+            hit = None
+            for i in range(len(self._ps_terminals)):
+                t = self._ps_term(i)
+                if not t or not t.get("started") or not t.get("hwnd"):
+                    continue
+                if not user32.IsWindow(t["hwnd"]):
+                    continue
+                frame = t["host_frame"]
+                try:
+                    if not frame.winfo_ismapped():
+                        continue
+                    fx, fy = frame.winfo_rootx(), frame.winfo_rooty()
+                    fw, fh = frame.winfo_width(), frame.winfo_height()
+                except Exception:
+                    continue
+                if fw > 10 and fh > 10 and fx <= px <= fx + fw and fy <= py <= fy + fh:
+                    hit = i
+                    break
+            if hit is None:
+                return
+            t = self._ps_term(hit)
+            if hit != self._ps_active:
+                self._ps_active = hit
+                self._ps_refresh_term_buttons()
+                self._ps_status_var.set(t["status"])
+            self._ps_activate(hit)
+            # 点击后 conhost 自身可能再处理一次焦点，延迟补一次确保焦点落在它上面
+            self.after(80, lambda i=hit: self._ps_reactivate_clicked(i))
+        except Exception:
+            pass
+
+    def _ps_reactivate_clicked(self, idx):
+        try:
+            if idx != self._ps_active:
+                return
+            t = self._ps_term(idx)
+            if not t or not t.get("hwnd"):
+                return
+            user32 = self._get_user32()
+            top = getattr(self, "_ps_toplevel_hwnd", None)
+            if top and int(user32.GetForegroundWindow() or 0) != int(top):
+                return
+            if user32.IsWindow(t["hwnd"]):
+                self._ps_activate(idx)
+        except Exception:
+            pass
 
     def _ps_start_focus_watchdog(self):
         """焦点看门狗：每 200ms 检查鼠标所停终端的控制台是否仍持键盘焦点。
@@ -4279,6 +5640,21 @@ export const BjzyTermState = async () => {
         t["agent"] = ""
         t["hook_state"] = ""
         t["status"] = "未启动"
+        t["cur_path"] = ""
+        t["agent_started_ts"] = 0.0
+        t["transcript_key"] = None
+        t["transcript"] = ""
+        t["turns"] = []
+        t["marker_sig"] = None
+        t["rail_ys"] = {}
+        t["rail_hover"] = None
+        t["rail_active"] = None
+        t["jumping"] = False
+        try:
+            for _side in ("a", "q"):
+                self._ps_rail_draw(idx, _side)
+        except Exception:
+            pass
 
     def _ps_cleanup(self, silent=False):
         """终止/释放全部终端控制台（程序关闭时调用）。"""
@@ -4311,17 +5687,82 @@ export const BjzyTermState = async () => {
             except Exception:
                 pass
             self._dir_sync_job = None
+        mjob = getattr(self, "_ps_marker_job", None)
+        if mjob:
+            try:
+                self.after_cancel(mjob)
+            except Exception:
+                pass
+            self._ps_marker_job = None
+        try:
+            self._ps_rail_hide_tip()
+        except Exception:
+            pass
         for idx in range(len(self._ps_terminals)):
             self._ps_cleanup_terminal(idx, silent=silent)
 
+
+
+class _SafeStream:
+    """无控制台/控制台句柄失效时（pythonw 启动，或嵌入终端时 FreeConsole 脱离原
+    cmd 控制台之后），对 sys.stdout/sys.stderr 的写操作会抛 OSError[WinError 6]
+    「句柄无效」，事件回调里的任何 print 都会把整个程序带崩；这里吞掉写错误。"""
+    __slots__ = ("_real",)
+
+    def __init__(self, real):
+        self._real = real
+
+    def _call(self, name, *a, **k):
+        if self._real is None:
+            return None
+        try:
+            return getattr(self._real, name)(*a, **k)
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def write(self, s):
+        return self._call("write", s)
+
+    def flush(self):
+        return self._call("flush")
+
+    def isatty(self):
+        return bool(self._call("isatty"))
+
+    def fileno(self):
+        return self._call("fileno")
+
+    def __getattr__(self, name):
+        if self._real is None:
+            raise AttributeError(name)
+        return getattr(self._real, name)
 
 
 def main():
     if os.name != "nt":
         print("此版本仅支持 Windows。macOS / Linux 请用各自目录下的版本。")
         sys.exit(1)
-    app = PowerShellTerminalApp()
-    app.mainloop()
+    sys.stdout = _SafeStream(sys.stdout)
+    sys.stderr = _SafeStream(sys.stderr)
+    try:
+        app = PowerShellTerminalApp()
+        app.mainloop()
+    except Exception:
+        import traceback
+        detail = traceback.format_exc()
+        try:
+            messagebox.showerror(
+                "程序异常退出",
+                f"程序遇到错误即将退出，请把以下信息截图反馈：\n\n{detail[:2000]}")
+        except Exception:
+            pass
+        try:
+            log_path = os.path.join(_app_dir(), "powershell_terminal_crash.txt")
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(detail)
+        except Exception:
+            pass
+        raise
 
 
 if __name__ == "__main__":

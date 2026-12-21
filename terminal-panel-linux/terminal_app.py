@@ -1130,6 +1130,17 @@ class TerminalApp(tk.Tk):
         self._term_x11_pressed = None
         self._term_marker_job = None
         self._term_marker_tip = None
+        # 悬停放大（主从布局）：鼠标停在某终端上 → 左半全高放大；其余在右半紧凑网格，
+        # 悬停右侧任一卡片切换；鼠标离开终端区域恢复原网格
+        self._term_hover_zoom_enabled = True
+        self._term_zoom_idx = None
+        self._term_zoom_slots = []
+        self._term_hover_job = None
+        self._term_hover_card = None
+        self._term_hover_since = 0.0
+        self._term_hover_suppress = None
+        self._term_hover_leave_since = 0.0
+        self._term_app_top_cache = None
         # 本目录同步按钮（Syncthing REST API，绿=已同步到所有电脑 / 红=有电脑未同步）
         self._dir_sync_btn = None
         self._dir_sync_job = None            # 轮询 after 句柄
@@ -1207,6 +1218,9 @@ class TerminalApp(tk.Tk):
         if isinstance(qp, list):
             self._term_quick_phrases = [
                 v.strip() for v in qp if isinstance(v, str) and v.strip()]
+        hz = data.get("terminal_hover_zoom", True)
+        if isinstance(hz, bool):
+            self._term_hover_zoom_enabled = hz
 
     def _save_config(self):
         try:
@@ -1229,6 +1243,7 @@ class TerminalApp(tk.Tk):
                 "terminal_names": getattr(self, "_term_names", [""] * 12),
                 "terminal_lights": getattr(self, "_term_light_states", [""] * 12),
                 "terminal_quick_phrases": getattr(self, "_term_quick_phrases", []),
+                "terminal_hover_zoom": bool(getattr(self, "_term_hover_zoom_enabled", True)),
             })
             tmp = self._config_file + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -1244,6 +1259,9 @@ class TerminalApp(tk.Tk):
     # ════════════════════════════════════════════════════════════════
 
     _TERM_MAX = 12
+    _TERM_HOVER_POLL_MS = 80      # 悬停检测轮询间隔
+    _TERM_HOVER_DWELL_MS = 150    # 鼠标停在卡片上多久触发放大/切换
+    _TERM_HOVER_LEAVE_MS = 250    # 鼠标离开终端区域多久恢复原网格
     _TERM_PATH_DISPLAY_MAX = 24
     _TERM_PATH_LABEL_WIDTH = 28
     # 网格布局阈值（1500x900 默认窗口实测：容器 1462x790，4 列时单卡宽 354px 仍可正常显示；
@@ -1324,6 +1342,12 @@ except Exception:
             font=("Microsoft YaHei UI", 8, "bold"), padx=10, pady=2,
             cursor="hand2")
         self._dir_sync_btn.pack(side=tk.LEFT, padx=(12, 0))
+        self._term_zoom_btn = RoundedButton(
+            bar, text="⤢ 悬停放大", bg=ENTRY, fg=TEXT, relief=tk.FLAT,
+            font=("Microsoft YaHei UI", 8), padx=8, pady=2, cursor="hand2",
+            command=self._term_toggle_hover_zoom)
+        self._term_zoom_btn.pack(side=tk.LEFT, padx=(10, 0))
+        self._term_refresh_zoom_btn()
         self._term_bar = bar
         self._term_hint_lbl = tk.Label(bar, text=self._TERM_HINT_FULL,
                                        bg=PANEL, fg=DIM,
@@ -1360,6 +1384,7 @@ except Exception:
         except Exception:
             pass
         self._term_watchdog_schedule()
+        self._term_hover_zoom_schedule()
         self._term_light_schedule()
         self._term_matrix_schedule(self._TERM_MATRIX_IDLE_MS)
         self._term_marker_schedule()
@@ -3392,6 +3417,10 @@ export const BjzyTermState = async () => {
         if not getattr(self, "_term_cards", None) or not getattr(self, "_term_container", None):
             return
         n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
+        if getattr(self, "_term_zoom_idx", None) is not None:
+            # 悬停放大中：保持主从布局（列/行权重自适应容器尺寸），只刷新路径截断
+            self._term_refresh_path_labels()
+            return
         layout = self._term_layout_for(n)
         if layout != getattr(self, "_term_last_layout", None):
             self._terminal_refresh_ui()
@@ -3402,6 +3431,19 @@ export const BjzyTermState = async () => {
         """按终端数量 + 容器尺寸排卡片网格（优先多列：见 _term_layout_for）。"""
         if not getattr(self, "_term_container", None) or not self._term_cards:
             return
+        # 任何常规重排（数量变化/窗口尺寸变化/关闭悬停放大）都退出悬停放大态
+        self._term_zoom_idx = None
+        self._term_zoom_slots = []
+        self._term_reset_hover_tracking()
+        self._term_apply_normal_layout()
+
+    def _term_reset_hover_tracking(self):
+        self._term_hover_card = None
+        self._term_hover_since = 0.0
+        self._term_hover_suppress = None
+        self._term_hover_leave_since = 0.0
+
+    def _term_apply_normal_layout(self):
         n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
         cols, rows = self._term_layout_for(n)
         self._term_last_layout = (cols, rows)
@@ -3424,7 +3466,7 @@ export const BjzyTermState = async () => {
                 c = c * span
             else:
                 span = 1
-            card["card"].grid(row=r, column=c, columnspan=span,
+            card["card"].grid(row=r, column=c, columnspan=span, rowspan=1,
                               sticky="nsew", padx=6, pady=6)
             self._term_refresh_card(i)
             self._term_refresh_light(i)
@@ -3434,6 +3476,313 @@ export const BjzyTermState = async () => {
             except Exception:
                 pass
         # 布局生效后按实际卡片宽度刷新路径截断（等几何管理器完成重排后再刷新）
+        try:
+            self.after_idle(self._term_refresh_path_labels)
+            self.after(80, self._term_refresh_path_labels)
+        except Exception:
+            pass
+
+    # ── 悬停放大（主从布局）──
+    #   鼠标停在某个终端卡片上达 _TERM_HOVER_DWELL_MS → 该卡片放大到容器左半、全高；
+    #   其余终端在右半排成 2 列紧凑网格，悬停右侧任一卡片即与放大窗交换位置；
+    #   鼠标离开终端容器（或窗口被其他程序盖住 / 切走页签）→ _TERM_HOVER_LEAVE_MS 后恢复原网格。
+
+    def _term_refresh_zoom_btn(self):
+        btn = getattr(self, "_term_zoom_btn", None)
+        if not btn:
+            return
+        try:
+            on = bool(getattr(self, "_term_hover_zoom_enabled", True))
+            btn.config(bg=ACCENT if on else ENTRY)
+        except Exception:
+            pass
+
+    def _term_toggle_hover_zoom(self):
+        self._term_hover_zoom_enabled = not bool(
+            getattr(self, "_term_hover_zoom_enabled", True))
+        self._term_refresh_zoom_btn()
+        if not self._term_hover_zoom_enabled and self._term_zoom_idx is not None:
+            self._term_exit_hover_zoom()
+        self._save_config()
+        if self._term_hover_zoom_enabled:
+            self._term_set_status(
+                f"⤢ 悬停放大已开启：鼠标停在终端上 {self._TERM_HOVER_DWELL_MS} ms 放大到左半，"
+                "悬停右侧卡片可切换，移出终端区域恢复原网格")
+        else:
+            self._term_set_status("⤢ 悬停放大已关闭")
+
+    def _term_hover_zoom_schedule(self):
+        job = getattr(self, "_term_hover_job", None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._term_hover_job = None
+        try:
+            self._term_hover_job = self.after(self._TERM_HOVER_POLL_MS,
+                                              self._term_hover_zoom_tick)
+        except Exception:
+            self._term_hover_job = None
+
+    def _term_hover_zoom_tick(self):
+        self._term_hover_job = None
+        try:
+            self._term_hover_zoom_step()
+        except Exception:
+            pass
+        self._term_hover_zoom_schedule()
+
+    def _term_pointer_root_child(self):
+        """当前鼠标位置：返回 (root_xid, 指针下顶层窗口 xid, 本程序顶层窗口 xid)。"""
+        lib, dpy = self._term_xlib_ensure()
+        if not lib or not dpy:
+            return 0, 0, 0
+        from ctypes import c_ulong, c_int, c_uint, byref
+        try:
+            root_id = int(lib.XDefaultRootWindow(dpy))
+        except Exception:
+            return 0, 0, 0
+        r = c_ulong(); ch = c_ulong()
+        rx = c_int(); ry = c_int(); wx = c_int(); wy = c_int(); mask = c_uint()
+        ok = lib.XQueryPointer(dpy, root_id, byref(r), byref(ch),
+                               byref(rx), byref(ry), byref(wx), byref(wy), byref(mask))
+        if not ok:
+            return 0, 0, 0
+        return root_id, int(ch.value), int(self._term_app_top_xid(root_id) or 0)
+
+    def _term_app_top_xid(self, root_w):
+        """本程序顶层窗口在 root 下的那一层（WM 框架或本窗口本身）。"""
+        cached = getattr(self, "_term_app_top_cache", None)
+        if cached:
+            return cached
+        lib, dpy = self._term_xlib_ensure()
+        if not lib or not dpy:
+            return 0
+        from ctypes import c_ulong, c_uint, byref, POINTER
+        try:
+            cur = int(self.winfo_id())
+        except Exception:
+            return 0
+        for _ in range(64):
+            rootq = c_ulong(); parent = c_ulong()
+            children = POINTER(c_ulong)(); n = c_uint()
+            if not lib.XQueryTree(dpy, cur, byref(rootq), byref(parent),
+                                  byref(children), byref(n)):
+                return 0
+            par = int(parent.value)
+            if par == 0 or par == root_w:
+                self._term_app_top_cache = cur
+                return cur
+            cur = par
+        return 0
+
+    def _term_pointer_in_app(self):
+        """判断鼠标处最上层窗口是否属于本程序（X11 XQueryPointer），
+        避免被其他程序窗口盖住时仍误判为「鼠标在终端区域」。"""
+        try:
+            root_id, child, top = self._term_pointer_root_child()
+            if root_id and top:
+                return bool(child) and child == top
+        except Exception:
+            pass
+        try:
+            return self.focus_displayof() is not None
+        except Exception:
+            return True
+
+    def _term_container_rect_contains(self, px, py):
+        try:
+            c = self._term_container
+            if not c.winfo_ismapped():
+                return False
+            x, y = c.winfo_rootx(), c.winfo_rooty()
+            w, h = c.winfo_width(), c.winfo_height()
+            return x <= px < x + w and y <= py < y + h
+        except Exception:
+            return False
+
+    def _term_card_at_screen_pos(self, px, py, n=None):
+        if n is None:
+            n = min(int(getattr(self, "_term_count", 1)), len(self._term_cards))
+        cards = getattr(self, "_term_cards", None) or []
+        for i in range(min(n, len(cards))):
+            card = cards[i].get("card")
+            try:
+                if not card.winfo_ismapped():
+                    continue
+                x, y = card.winfo_rootx(), card.winfo_rooty()
+                w, h = card.winfo_width(), card.winfo_height()
+            except Exception:
+                continue
+            if x <= px < x + w and y <= py < y + h:
+                return i
+        return None
+
+    def _term_hover_zoom_active_ok(self):
+        n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
+        if n < 3 or not getattr(self, "_term_hover_zoom_enabled", True):
+            return False
+        try:
+            return str(self._notebook.select()) == str(self._tab_terminal)
+        except Exception:
+            return False
+
+    def _term_hover_zoom_step(self):
+        if not getattr(self, "_term_cards", None) or not getattr(self, "_term_container", None):
+            return
+        n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
+        if not self._term_hover_zoom_active_ok():
+            if self._term_zoom_idx is not None:
+                self._term_exit_hover_zoom()
+            self._term_reset_hover_tracking()
+            return
+        try:
+            px, py = self.winfo_pointerxy()
+        except Exception:
+            return
+        inside = (self._term_container_rect_contains(px, py)
+                  and self._term_pointer_in_app())
+        now = time.monotonic()
+        if not inside:
+            self._term_hover_card = None
+            self._term_hover_since = 0.0
+            if self._term_zoom_idx is None:
+                self._term_hover_suppress = None
+                self._term_hover_leave_since = 0.0
+                return
+            # 放大中：鼠标离开终端区域，宽限 _TERM_HOVER_LEAVE_MS 后恢复原网格
+            if not self._term_hover_leave_since:
+                self._term_hover_leave_since = now
+            elif (now - self._term_hover_leave_since) * 1000.0 >= self._TERM_HOVER_LEAVE_MS:
+                self._term_exit_hover_zoom()
+            return
+        self._term_hover_leave_since = 0.0
+        idx = self._term_card_at_screen_pos(px, py, n)
+        # 刚切换后指针原地落在换过来的卡片上：须先移开，避免来回抖动切换
+        if self._term_hover_suppress is not None:
+            if idx == self._term_hover_suppress:
+                self._term_hover_since = 0.0
+                return
+            self._term_hover_suppress = None
+        if idx is None:
+            self._term_hover_card = None
+            self._term_hover_since = 0.0
+            return
+        if idx != self._term_hover_card:
+            self._term_hover_card = idx
+            self._term_hover_since = now
+            return
+        if (now - self._term_hover_since) * 1000.0 < self._TERM_HOVER_DWELL_MS:
+            return
+        if idx == self._term_zoom_idx:
+            return
+        self._term_enter_hover_zoom(idx)
+
+    def _term_enter_hover_zoom(self, idx):
+        n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
+        if idx is None or idx < 0 or idx >= n:
+            return
+        cur = self._term_zoom_idx
+        if cur is None:
+            slots = [i for i in range(n) if i != idx]
+        else:
+            if idx == cur:
+                return
+            old = list(self._term_zoom_slots or [])
+            slots = [cur if x == idx else x for x in old if x != cur]
+            if idx not in old:
+                slots = [i for i in range(n) if i != idx]
+        self._term_zoom_idx = idx
+        self._term_zoom_slots = slots
+        self._term_apply_zoom_layout()
+        try:
+            self._term_container.update_idletasks()
+        except Exception:
+            pass
+        try:
+            px, py = self.winfo_pointerxy()
+            under = self._term_card_at_screen_pos(px, py, n)
+        except Exception:
+            under = None
+        self._term_hover_card = under
+        self._term_hover_since = 0.0
+        self._term_hover_suppress = under if (under is not None and under != idx) else None
+        self._term_hover_leave_since = 0.0
+        # 放大窗即当前操作对象：程序有焦点时把键盘焦点交给放大窗的 xterm
+        try:
+            if self.focus_displayof() is not None:
+                self._term_focus(idx)
+        except Exception:
+            pass
+
+    def _term_exit_hover_zoom(self):
+        if self._term_zoom_idx is None:
+            self._term_reset_hover_tracking()
+            return
+        self._term_zoom_idx = None
+        self._term_zoom_slots = []
+        self._term_reset_hover_tracking()
+        self._terminal_refresh_ui()
+
+    def _term_apply_zoom_layout(self):
+        if not getattr(self, "_term_container", None) or not self._term_cards:
+            return
+        n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
+        zi = self._term_zoom_idx
+        if zi is None or zi < 0 or zi >= n:
+            self._term_zoom_idx = None
+            self._term_zoom_slots = []
+            self._term_apply_normal_layout()
+            return
+        # 兜底整理右侧槽位：恰好包含除放大窗外的所有终端
+        slots = []
+        for i in (self._term_zoom_slots or []):
+            if isinstance(i, int) and 0 <= i < n and i != zi and i not in slots:
+                slots.append(i)
+        for i in range(n):
+            if i != zi and i not in slots:
+                slots.append(i)
+        self._term_zoom_slots = slots
+        right_n = len(slots)
+        right_cols = 2 if right_n >= 2 else 1
+        right_rows = max(1, (right_n + right_cols - 1) // right_cols)
+        for c in range(self._TERM_MAX):
+            self._term_container.columnconfigure(c, weight=0, uniform="")
+        for r in range(self._TERM_MAX):
+            self._term_container.rowconfigure(r, weight=0, uniform="")
+        if right_cols == 2:
+            # 左半（权重 2）+ 右半两列（权重 1）同组 uniform → 精确 50% / 25% / 25%
+            self._term_container.columnconfigure(0, weight=2, uniform="zoomcol")
+            self._term_container.columnconfigure(1, weight=1, uniform="zoomcol")
+            self._term_container.columnconfigure(2, weight=1, uniform="zoomcol")
+        else:
+            self._term_container.columnconfigure(0, weight=1, uniform="zoomcol")
+            self._term_container.columnconfigure(1, weight=1, uniform="zoomcol")
+        for r in range(right_rows):
+            self._term_container.rowconfigure(r, weight=1, uniform="zoomrow")
+        last_single = (right_cols == 2 and right_n % 2 == 1)
+        for i, card in enumerate(self._term_cards):
+            if i >= n:
+                card["card"].grid_remove()
+        zcard = self._term_cards[zi]["card"]
+        zcard.grid(row=0, column=0, rowspan=right_rows, columnspan=1,
+                   sticky="nsew", padx=6, pady=6)
+        for s, ci in enumerate(slots):
+            ccard = self._term_cards[ci]["card"]
+            r = s // right_cols
+            c = 1 + (s % right_cols)
+            span = 2 if (last_single and s == right_n - 1) else 1
+            ccard.grid(row=r, column=c, columnspan=span, rowspan=1,
+                       sticky="nsew", padx=6, pady=6)
+        for i in range(n):
+            self._term_refresh_card(i)
+            self._term_refresh_light(i)
+        for k, b in self._term_count_btns.items():
+            try:
+                b.config(bg=ACCENT if k == n else ENTRY)
+            except Exception:
+                pass
         try:
             self.after_idle(self._term_refresh_path_labels)
             self.after(80, self._term_refresh_path_labels)
@@ -3849,6 +4198,13 @@ export const BjzyTermState = async () => {
             lib.XQueryTree.restype = ctypes.c_int
             lib.XMoveResizeWindow.argtypes = [c_void_p, c_ulong, c_int, c_int, c_uint, c_uint]
             lib.XMoveResizeWindow.restype = ctypes.c_int
+            lib.XQueryPointer.argtypes = [
+                c_void_p, c_ulong, POINTER(c_ulong), POINTER(c_ulong),
+                POINTER(c_int), POINTER(c_int), POINTER(c_int), POINTER(c_int),
+                POINTER(c_uint)]
+            lib.XQueryPointer.restype = ctypes.c_int
+            lib.XDefaultRootWindow.argtypes = [c_void_p]
+            lib.XDefaultRootWindow.restype = c_ulong
             lib.XSetInputFocus.argtypes = [c_void_p, c_ulong, c_int, c_ulong]
             lib.XSetInputFocus.restype = ctypes.c_int
             lib.XGetInputFocus.argtypes = [c_void_p, POINTER(c_ulong), POINTER(c_int)]
@@ -4302,6 +4658,7 @@ export const BjzyTermState = async () => {
                 px, py = self.winfo_pointerxy()
                 cur_focus = self._term_x_focus_window()
                 n = min(int(getattr(self, "_term_count", 1)), len(self._term_cards))
+                zoom_idx = getattr(self, "_term_zoom_idx", None)
                 for i in range(n):
                     t = self._term_cards[i]
                     xid = t.get("xid")
@@ -4316,13 +4673,17 @@ export const BjzyTermState = async () => {
                     except Exception:
                         continue
                     if rx <= px < rx + hw and ry <= py < ry + hh:
-                        if int(cur_focus or 0) != int(xid):
+                        # 悬停放大中：键盘焦点跟随放大窗，而不是停在鼠标下被换过来的小窗
+                        focus_i = (zoom_idx if (zoom_idx is not None
+                                                and 0 <= zoom_idx < n) else i)
+                        fxid = self._term_cards[focus_i].get("xid") or xid
+                        if int(cur_focus or 0) != int(fxid):
                             try:
                                 app_has_focus = self.focus_displayof() is not None
                             except Exception:
                                 app_has_focus = False
                             if app_has_focus:
-                                self._term_focus(i)
+                                self._term_focus(focus_i)
                         break
         except Exception:
             pass
@@ -4337,6 +4698,13 @@ export const BjzyTermState = async () => {
             except Exception:
                 pass
             self._term_watchdog_job = None
+        hjob = getattr(self, "_term_hover_job", None)
+        if hjob:
+            try:
+                self.after_cancel(hjob)
+            except Exception:
+                pass
+            self._term_hover_job = None
         ljob = getattr(self, "_term_light_job", None)
         if ljob:
             try:

@@ -1,34 +1,38 @@
 # 🖥 终端 — Linux 独立版
 
-从 `smart_pdf_read.py` 的「🖥 终端」页签抽出的独立单窗口程序（原 PowerShell 页签的 Linux 版）。
+多 AI 编程终端同屏工作台（Linux / X11），完整介绍与依赖说明见仓库根目录
+[README.md](../README.md)。
 
-## 功能
-- 顶部「🎨 颜色」按钮：颜色设置面板（22 套预设主题一键切换 + 10 个区域颜色逐项自定义，应用后立即生效并保存到 config.json）
-- 顶部「⇄ 本目录同步」按钮：经本机 Syncthing REST API 检测本程序目录是否已同步到所有电脑（绿=全部已同步 / 红=有电脑未同步，每 4 秒刷新）；点击弹出详情，列出未同步电脑及原因
-- 最多 12 个终端同屏平铺（自适应网格），每终端用 `xterm -into` 嵌入 Tk 宿主 Frame（X11）
-- xterm 里用独立 tmux socket 包一层：支持标记跳转与括号粘贴发送
-- 每终端：AI 工具按钮（Claude / CodeBuddy / Codex / OpenCode）+ `>_ 终端`
+## 功能摘要
+- 最多 12 个终端同屏平铺（自适应网格），每终端用 `xterm -into` 嵌入 Tk 宿主 Frame（X11），
+  外层再包一层独立 tmux socket：支撑问答轨道跳转与括号粘贴发送
+- 每终端：AI 工具按钮（Claude / CodeBuddy / Codex / OpenCode）+ `>_ 终端`，一键在卡片子项目路径启动
 - 每终端子项目路径：✎ 选择目录；双击路径 → 重启终端直达运行 `claude --permission-mode auto`
-- 每终端状态灯：左键循环 / 右键直选；claude / codebuddy / codex / opencode 自动同步（hooks / plugin）
-- 完成状态（绿灯 done）时终端卡片整窗显示黑客帝国数字代码雨（黑底绿码多列下落翻动，点击关闭并聚焦终端），更直观提示任务已完成
-- 左右问答标记轨道（左=Claude 回复 / 右=我的提问，数据来自 Claude 会话 JSONL）：
+- 每终端状态灯：左键循环 / 右键直选；Claude / CodeBuddy / Codex / OpenCode 通过自动生成的临时
+  hooks / plugin 同步（不改全局配置）
+- 完成状态（绿灯 done）时终端卡片整窗显示黑客帝国数字代码雨（点击关闭并聚焦终端）
+- 左右问答标记轨道（左=AI 回复 / 右=我的提问，数据来自 Claude / CodeBuddy / OpenCode 本地会话记录）：
   悬停预览，点击经 tmux 在当前终端里定位该轮
-- 右键菜单「💬 常用语」：点击经 tmux 括号粘贴到终端输入框并回车发送；管理窗增删改/排序
+- 右键菜单「📋 粘贴」「💬 常用语」：常用语点击后经 tmux 括号粘贴进终端并回车发送；管理窗增删改/排序
+- 顶部「🎨 颜色」：22 套预设主题 + 10 个区域逐项自定义，立即生效并保存到 `config.json`
+- 顶部「⇄ 本目录同步」：经本机 Syncthing REST API 检查本程序目录是否已同步到所有电脑（可选）
 - 配置保存在同目录 `config.json`
 
 ## 系统依赖
 ```bash
-sudo apt install python3-tk xterm tmux
+sudo apt install python3-tk python3-pil xterm tmux libx11-6
 ```
-Python 依赖：`pip install -r requirements.txt`（Pillow；本机已有 / 上级 `.venv` 时会自动使用）
+（`python3-pil` 即 Pillow；如用 pip 请在仓库根目录建 `.venv` 并 `pip install -r terminal-panel-linux/requirements.txt`，
+启动脚本会自动优先使用 `../.venv/bin/python`。）
 
 ## 运行
 ```bash
 ./run_linux.sh
 ```
-需在 X11 会话（Wayland 下通过 XWayland）。
+需在 X11 会话（Wayland 下通过 XWayland）。AI CLI（可选）：`claude` / `codebuddy` / `codex` / `opencode`。
 
 ## 文件
 - `terminal_app.py` — 主程序
+- `app_icon.png` — 程序图标
 - `requirements.txt` — Pillow
 - `run_linux.sh` — 启动脚本

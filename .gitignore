@@ -1,8 +1,19 @@
 __pycache__/
 *.pyc
+.DS_Store
+
+# 本机配置（可能包含绝对路径），不入库；格式见 config.example.json
 config.json
 config.json.tmp
-.DS_Store
+config.sync-conflict-*.json
+*.tmp
+
+# Python 虚拟环境
+.venv/
+venv/
+linux-tk/
+
+# 旧版遗留
 ps_snippets/
 powershell_terminal_error.log
 powershell_terminal_crash.txt

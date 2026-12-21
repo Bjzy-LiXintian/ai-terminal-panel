@@ -1,0 +1,50 @@
+{
+  "app_theme": "pure_black",
+  "terminal_count": 2,
+  "terminal_paths": [
+    "/path/to/project-a",
+    "/path/to/project-b",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    ""
+  ],
+  "terminal_names": [
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    ""
+  ],
+  "terminal_lights": [
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    ""
+  ],
+  "terminal_quick_phrases": [
+    "继续",
+    "总结一下我们做了什么"
+  ]
+}

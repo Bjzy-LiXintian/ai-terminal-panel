@@ -1141,6 +1141,9 @@ class TerminalApp(tk.Tk):
         self._term_hover_suppress = None
         self._term_hover_leave_since = 0.0
         self._term_app_top_cache = None
+        # 右键菜单弹出期间冻结悬停放大（菜单是独立 X 窗口，避免被误判为离开终端区域）
+        self._term_menu_open = False
+        self._term_popup_menu = None
         # 本目录同步按钮（Syncthing REST API，绿=已同步到所有电脑 / 红=有电脑未同步）
         self._dir_sync_btn = None
         self._dir_sync_job = None            # 轮询 after 句柄
@@ -2299,10 +2302,11 @@ except Exception:
                          command=lambda: self._term_set_light(idx, "ongoing"))
         menu.add_separator()
         menu.add_command(label="⚪ 无状态", command=lambda: self._term_set_light(idx, ""))
+        self._term_freeze_hover_for_menu(menu)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         except Exception:
-            pass
+            self._term_unfreeze_hover_for_menu(menu)
 
     def _term_light_schedule(self):
         try:
@@ -3497,6 +3501,25 @@ export const BjzyTermState = async () => {
         except Exception:
             pass
 
+    def _term_freeze_hover_for_menu(self, menu):
+        """菜单弹出期间冻结悬停放大：菜单是独立 X 窗口，XQueryPointer 会把指针
+        判成「不在本程序/离开终端区域」，导致放大窗在右键时缩回原网格。"""
+        self._term_menu_open = True
+        self._term_popup_menu = menu
+        def _unfreeze(_e=None):
+            self._term_unfreeze_hover_for_menu(menu)
+        try:
+            menu.bind("<Unmap>", _unfreeze, add="+")
+            menu.bind("<Destroy>", _unfreeze, add="+")
+        except Exception:
+            pass
+
+    def _term_unfreeze_hover_for_menu(self, menu=None):
+        cur = getattr(self, "_term_popup_menu", None)
+        if menu is None or cur is menu:
+            self._term_menu_open = False
+            self._term_popup_menu = None
+
     def _term_toggle_hover_zoom(self):
         self._term_hover_zoom_enabled = not bool(
             getattr(self, "_term_hover_zoom_enabled", True))
@@ -3636,6 +3659,12 @@ export const BjzyTermState = async () => {
             if self._term_zoom_idx is not None:
                 self._term_exit_hover_zoom()
             self._term_reset_hover_tracking()
+            return
+        if getattr(self, "_term_menu_open", False):
+            # 右键菜单弹出期间冻结悬停放大：不切换、不因菜单窗覆盖指针而恢复原网格
+            self._term_hover_card = None
+            self._term_hover_since = 0.0
+            self._term_hover_leave_since = 0.0
             return
         try:
             px, py = self.winfo_pointerxy()
@@ -3874,10 +3903,11 @@ export const BjzyTermState = async () => {
                 x_root, y_root = self.winfo_pointerx(), self.winfo_pointery()
         # X11 下 tk_popup 是异步的（内部 grab -global 后立即返回），
         # 不能紧接着 grab_release，否则菜单失去关闭用的抓取、点别处不会消失
+        self._term_freeze_hover_for_menu(menu)
         try:
             menu.tk_popup(int(x_root), int(y_root))
         except Exception:
-            pass
+            self._term_unfreeze_hover_for_menu(menu)
 
     def _term_on_path_dblclick(self, idx):
         """双击路径：空 → 选择目录；已设置 → 在该内嵌终端 cd 到该目录并运行 claude。"""

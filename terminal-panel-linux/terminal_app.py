@@ -1130,9 +1130,8 @@ class TerminalApp(tk.Tk):
         self._term_x11_pressed = None
         self._term_marker_job = None
         self._term_marker_tip = None
-        # 悬停放大（主从布局）：鼠标停在某终端上 → 左半全高放大；其余在右半紧凑网格，
-        # 悬停右侧任一卡片切换；鼠标离开终端区域恢复原网格
-        self._term_hover_zoom_enabled = True
+        # 固定放大（主从布局）：默认始终均匀网格；点击「📌 固定放大」后锁定主从布局
+        # （一个终端占左半全高，其余在右半紧凑网格），固定期间悬停右侧卡片可切换放大窗
         self._term_hover_zoom_pinned = False
         self._term_zoom_last_idx = None
         self._term_zoom_idx = None
@@ -1141,9 +1140,8 @@ class TerminalApp(tk.Tk):
         self._term_hover_card = None
         self._term_hover_since = 0.0
         self._term_hover_suppress = None
-        self._term_hover_leave_since = 0.0
         self._term_app_top_cache = None
-        # 右键菜单弹出期间冻结悬停放大（菜单是独立 X 窗口，避免被误判为离开终端区域）
+        # 右键菜单弹出期间冻结悬停切换（菜单是独立 X 窗口）
         self._term_menu_open = False
         self._term_popup_menu = None
         # 本目录同步按钮（Syncthing REST API，绿=已同步到所有电脑 / 红=有电脑未同步）
@@ -1223,15 +1221,9 @@ class TerminalApp(tk.Tk):
         if isinstance(qp, list):
             self._term_quick_phrases = [
                 v.strip() for v in qp if isinstance(v, str) and v.strip()]
-        hz = data.get("terminal_hover_zoom", True)
-        if isinstance(hz, bool):
-            self._term_hover_zoom_enabled = hz
         pz = data.get("terminal_hover_zoom_pinned", False)
         if isinstance(pz, bool):
             self._term_hover_zoom_pinned = pz
-        if self._term_hover_zoom_pinned:
-            # 固定放大依赖悬停放大布局，配置不一致时以固定开启为准
-            self._term_hover_zoom_enabled = True
 
     def _save_config(self):
         try:
@@ -1254,7 +1246,6 @@ class TerminalApp(tk.Tk):
                 "terminal_names": getattr(self, "_term_names", [""] * 12),
                 "terminal_lights": getattr(self, "_term_light_states", [""] * 12),
                 "terminal_quick_phrases": getattr(self, "_term_quick_phrases", []),
-                "terminal_hover_zoom": bool(getattr(self, "_term_hover_zoom_enabled", True)),
                 "terminal_hover_zoom_pinned": bool(
                     getattr(self, "_term_hover_zoom_pinned", False)),
             })
@@ -1272,9 +1263,8 @@ class TerminalApp(tk.Tk):
     # ════════════════════════════════════════════════════════════════
 
     _TERM_MAX = 12
-    _TERM_HOVER_POLL_MS = 80      # 悬停检测轮询间隔
-    _TERM_HOVER_DWELL_MS = 150    # 鼠标停在卡片上多久触发放大/切换
-    _TERM_HOVER_LEAVE_MS = 250    # 鼠标离开终端区域多久恢复原网格
+    _TERM_HOVER_POLL_MS = 80      # 固定放大时悬停切换的指针轮询间隔
+    _TERM_HOVER_DWELL_MS = 150    # 鼠标停在右侧卡片上多久切换到左半放大
     _TERM_PATH_DISPLAY_MAX = 24
     _TERM_PATH_LABEL_WIDTH = 28
     # 网格布局阈值（1500x900 默认窗口实测：容器 1462x790，4 列时单卡宽 354px 仍可正常显示；
@@ -1355,17 +1345,11 @@ except Exception:
             font=("Microsoft YaHei UI", 8, "bold"), padx=10, pady=2,
             cursor="hand2")
         self._dir_sync_btn.pack(side=tk.LEFT, padx=(12, 0))
-        self._term_zoom_btn = RoundedButton(
-            bar, text="⤢ 悬停放大", bg=ENTRY, fg=TEXT, relief=tk.FLAT,
-            font=("Microsoft YaHei UI", 8), padx=8, pady=2, cursor="hand2",
-            command=self._term_toggle_hover_zoom)
-        self._term_zoom_btn.pack(side=tk.LEFT, padx=(10, 0))
         self._term_pin_btn = RoundedButton(
             bar, text="📌 固定放大", bg=ENTRY, fg=TEXT, relief=tk.FLAT,
             font=("Microsoft YaHei UI", 8), padx=8, pady=2, cursor="hand2",
             command=self._term_toggle_pin)
-        self._term_pin_btn.pack(side=tk.LEFT, padx=(6, 0))
-        self._term_refresh_zoom_btn()
+        self._term_pin_btn.pack(side=tk.LEFT, padx=(10, 0))
         self._term_refresh_pin_btn()
         self._term_bar = bar
         self._term_hint_lbl = tk.Label(bar, text=self._TERM_HINT_FULL,
@@ -3461,7 +3445,6 @@ export const BjzyTermState = async () => {
         self._term_hover_card = None
         self._term_hover_since = 0.0
         self._term_hover_suppress = None
-        self._term_hover_leave_since = 0.0
 
     def _term_apply_normal_layout(self):
         n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
@@ -3502,20 +3485,10 @@ export const BjzyTermState = async () => {
         except Exception:
             pass
 
-    # ── 悬停放大（主从布局）──
-    #   鼠标停在某个终端卡片上达 _TERM_HOVER_DWELL_MS → 该卡片放大到容器左半、全高；
-    #   其余终端在右半排成 2 列紧凑网格，悬停右侧任一卡片即与放大窗交换位置；
-    #   鼠标离开终端容器（或窗口被其他程序盖住 / 切走页签）→ _TERM_HOVER_LEAVE_MS 后恢复原网格。
-
-    def _term_refresh_zoom_btn(self):
-        btn = getattr(self, "_term_zoom_btn", None)
-        if not btn:
-            return
-        try:
-            on = bool(getattr(self, "_term_hover_zoom_enabled", True))
-            btn.config(bg=ACCENT if on else ENTRY)
-        except Exception:
-            pass
+    # ── 固定放大（主从布局，仅点击「📌 固定放大」后生效）──
+    #   默认始终按终端数量均匀网格排布；固定后一个终端占容器左半、全高，
+    #   其余终端在右半排成 2 列紧凑网格；固定期间鼠标停在右侧卡片上达
+    #   _TERM_HOVER_DWELL_MS 即切换左半放大窗；取消固定立即恢复均匀网格。
 
     def _term_refresh_pin_btn(self):
         btn = getattr(self, "_term_pin_btn", None)
@@ -3538,18 +3511,20 @@ export const BjzyTermState = async () => {
         self._term_hover_zoom_pinned = not bool(
             getattr(self, "_term_hover_zoom_pinned", False))
         self._term_refresh_pin_btn()
+        n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
         if self._term_hover_zoom_pinned:
-            if not self._term_hover_zoom_enabled:
-                self._term_hover_zoom_enabled = True
-                self._term_refresh_zoom_btn()
-            n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
-            if n >= 2 and self._term_zoom_idx is None:
-                self._term_hover_leave_since = 0.0
-                self._term_enter_hover_zoom(self._term_pin_default_idx(n))
-            self._term_set_status(
-                "📌 固定放大已开启：始终有一个终端占左半放大，悬停右侧卡片可切换；再点按钮取消固定")
+            if n >= 2:
+                if self._term_zoom_idx is None:
+                    self._term_enter_hover_zoom(self._term_pin_default_idx(n))
+                self._term_set_status(
+                    "📌 固定放大已开启：一个终端占左半放大、其余缩略在右侧，"
+                    "悬停右侧卡片可切换；再点按钮恢复均匀网格")
+            else:
+                self._term_set_status("📌 固定放大已开启：至少需要 2 个终端后生效")
         else:
-            self._term_set_status("📌 固定放大已关闭")
+            if self._term_zoom_idx is not None:
+                self._term_exit_hover_zoom()
+            self._term_set_status("📌 固定放大已关闭：恢复均匀网格排布")
         self._save_config()
 
     def _term_freeze_hover_for_menu(self, menu):
@@ -3570,24 +3545,6 @@ export const BjzyTermState = async () => {
         if menu is None or cur is menu:
             self._term_menu_open = False
             self._term_popup_menu = None
-
-    def _term_toggle_hover_zoom(self):
-        self._term_hover_zoom_enabled = not bool(
-            getattr(self, "_term_hover_zoom_enabled", True))
-        self._term_refresh_zoom_btn()
-        if not self._term_hover_zoom_enabled:
-            if self._term_hover_zoom_pinned:
-                self._term_hover_zoom_pinned = False
-                self._term_refresh_pin_btn()
-            if self._term_zoom_idx is not None:
-                self._term_exit_hover_zoom()
-        self._save_config()
-        if self._term_hover_zoom_enabled:
-            self._term_set_status(
-                f"⤢ 悬停放大已开启：鼠标停在终端上 {self._TERM_HOVER_DWELL_MS} ms 放大到左半，"
-                "悬停右侧卡片可切换，移出终端区域恢复原网格")
-        else:
-            self._term_set_status("⤢ 悬停放大已关闭")
 
     def _term_hover_zoom_schedule(self):
         job = getattr(self, "_term_hover_job", None)
@@ -3699,11 +3656,10 @@ export const BjzyTermState = async () => {
 
     def _term_hover_zoom_active_ok(self):
         n = max(1, min(self._TERM_MAX, int(getattr(self, "_term_count", 1))))
-        if getattr(self, "_term_hover_zoom_pinned", False):
-            # 固定放大：≥2 个终端就保持主从布局（2 个终端时左右各一半）
-            if n < 2:
-                return False
-        elif n < 3 or not getattr(self, "_term_hover_zoom_enabled", True):
+        # 只有点了「📌 固定放大」才进入主从放大布局；未固定时始终均匀网格
+        if not getattr(self, "_term_hover_zoom_pinned", False):
+            return False
+        if n < 2:
             return False
         try:
             return str(self._notebook.select()) == str(self._tab_terminal)
@@ -3720,13 +3676,11 @@ export const BjzyTermState = async () => {
             self._term_reset_hover_tracking()
             return
         if getattr(self, "_term_menu_open", False):
-            # 右键菜单弹出期间冻结悬停放大：不切换、不因菜单窗覆盖指针而恢复原网格
+            # 右键菜单弹出期间冻结悬停切换
             self._term_hover_card = None
             self._term_hover_since = 0.0
-            self._term_hover_leave_since = 0.0
             return
-        if (getattr(self, "_term_hover_zoom_pinned", False)
-                and self._term_zoom_idx is None and n >= 2):
+        if self._term_zoom_idx is None and n >= 2:
             # 固定模式下始终保证有一个放大窗（启动/改数量后自动补上）
             self._term_enter_hover_zoom(self._term_pin_default_idx(n))
             return
@@ -3738,23 +3692,10 @@ export const BjzyTermState = async () => {
                   and self._term_pointer_in_app())
         now = time.monotonic()
         if not inside:
+            # 固定放大：鼠标离开终端区域/被盖住也不恢复，只是不触发切换
             self._term_hover_card = None
             self._term_hover_since = 0.0
-            if getattr(self, "_term_hover_zoom_pinned", False):
-                # 固定放大：鼠标离开终端区域/被盖住也不恢复
-                self._term_hover_leave_since = 0.0
-                return
-            if self._term_zoom_idx is None:
-                self._term_hover_suppress = None
-                self._term_hover_leave_since = 0.0
-                return
-            # 放大中：鼠标离开终端区域，宽限 _TERM_HOVER_LEAVE_MS 后恢复原网格
-            if not self._term_hover_leave_since:
-                self._term_hover_leave_since = now
-            elif (now - self._term_hover_leave_since) * 1000.0 >= self._TERM_HOVER_LEAVE_MS:
-                self._term_exit_hover_zoom()
             return
-        self._term_hover_leave_since = 0.0
         idx = self._term_card_at_screen_pos(px, py, n)
         # 刚切换后指针原地落在换过来的卡片上：须先移开，避免来回抖动切换
         if self._term_hover_suppress is not None:
@@ -3806,7 +3747,6 @@ export const BjzyTermState = async () => {
         self._term_hover_card = under
         self._term_hover_since = 0.0
         self._term_hover_suppress = under if (under is not None and under != idx) else None
-        self._term_hover_leave_since = 0.0
         # 放大窗即当前操作对象：程序有焦点时把键盘焦点交给放大窗的 xterm
         try:
             if self.focus_displayof() is not None:

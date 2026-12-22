@@ -4539,7 +4539,7 @@ export const BjzyTermState = async () => {
         tmux_conf = ""
         if tmux:
             sock = f"bjzy_t{os.getpid()}_{idx}"
-            tmux_conf = self._term_tmux_conf_path(idx, mouse_on=(agent == "codebuddy"))
+            tmux_conf = self._term_tmux_conf_path(idx, mouse_on=True)
         if tmux and tmux_conf:
             self._term_tmux_kill(sock)
             argv = [xterm, "-into", hex(fid), "-T", title, "-u8",

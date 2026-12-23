@@ -7,6 +7,10 @@
 - 顶部「⇄ 本目录同步」按钮：经本机 Syncthing REST API 检测本程序目录是否已同步到所有电脑（绿=全部已同步 / 红=有电脑未同步，每 4 秒刷新）；点击弹出详情，列出未同步电脑及原因
 - 最多 12 个终端同屏平铺（自适应网格），每终端用 `conhost.exe` 包一层，把真实
   PowerShell（pwsh / powershell）经典控制台窗口 `SetParent` 嵌入 Tk 窗口
+- 固定放大（顶部「📌 固定放大」，≥2 个终端生效）：默认始终按均匀网格排布；点击「📌 固定放大」后
+  进入主从布局——一个终端占左半放大（全高），其余在右边 2 列紧凑缩略；固定期间鼠标离开终端区域
+  也不会恢复原网格，悬停右侧任一卡片约 0.15 秒可切换左半放大窗（也可点顶部终端标签/点击卡片切换）；
+  再点一次取消固定，立即恢复原来的均匀网格；状态保存在 `config.json` 的 `powershell_terminal_pinned`
 - 每终端：AI 工具按钮（Claude / CodeBuddy / Codex / OpenCode）+ `>_ 终端`
 - 每终端子项目路径：✎ 选择目录；双击路径 → 在该终端直达运行 `claude --permission-mode auto`
   （⚙ 设置可选「双击路径用 Windows Terminal 运行 Claude」）

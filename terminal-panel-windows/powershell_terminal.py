@@ -59,23 +59,51 @@ CANVAS  = "#0a0b12"
 _CLI_DIRS_CACHE = None
 
 
-def _extra_cli_dirs():
-    """收集用户/系统 PATH（含注册表最新值）及常见 CLI 安装目录（只探测一次并缓存）。"""
+def _expand_env_vars(s):
+    """展开 %VAR% 形式的 Windows 环境变量（注册表 PATH 的 REG_EXPAND_SZ 常带未展开变量）。"""
+    if not s or "%" not in s:
+        return s
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "%":
+            j = s.find("%", i + 1)
+            if j > i:
+                name = s[i + 1:j]
+                val = (os.environ.get(name) or os.environ.get(name.upper())
+                       or os.environ.get(name.lower()))
+                if val is not None:
+                    out.append(val)
+                    i = j + 1
+                    continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def _extra_cli_dirs(refresh=False):
+    """收集用户/系统 PATH（含注册表最新值）及常见 CLI 安装目录并缓存。
+    refresh=True 时忽略旧缓存重新探测（程序运行期间新装了 claude 也能找到）。"""
     global _CLI_DIRS_CACHE
-    if _CLI_DIRS_CACHE is not None:
+    if _CLI_DIRS_CACHE is not None and not refresh:
         return list(_CLI_DIRS_CACHE)
     home = os.path.expanduser("~")
     appdata = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
     local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
     dirs = [
         os.path.join(appdata, "npm"),
+        os.path.join(home, "AppData", "Roaming", "npm"),
         os.path.join(home, ".local", "bin"),
         os.path.join(home, "bin"),
         os.path.join(local, "Programs", "claude"),
         os.path.join(home, ".bun", "bin"),
         os.path.join(home, "scoop", "shims"),
         os.path.join(home, ".volta", "bin"),
+        os.path.join(local, "Volta", "bin"),
         os.path.join(local, "pnpm"),
+        os.path.join(appdata, "pnpm"),
+        os.path.join(home, ".npm-global", "bin"),
     ]
     # 从注册表重新读取用户/系统 PATH（Explorer 常驻进程可能带着旧 PATH 启动本程序）
     try:
@@ -89,40 +117,106 @@ def _extra_cli_dirs():
                     val, _ = winreg.QueryValueEx(k, "Path")
             except OSError:
                 continue
-            dirs.extend(p for p in str(val).split(os.pathsep) if p)
+            for p in str(val).split(os.pathsep):
+                p = _expand_env_vars(p)
+                if p:
+                    dirs.append(p)
     except Exception:
         pass
     # nvm-windows / fnm 的 node 版本目录（claude 常是 npm 全局包）
     try:
         import glob as _glob
         nvm_link = os.environ.get("NVM_SYMLINK", os.path.join(local, "nvm"))
+        nvm_home = os.environ.get("NVM_HOME", os.path.join(appdata, "nvm"))
         for pat in (
                 nvm_link,
                 os.path.join(local, "fnm_multishells", "*"),
                 os.path.join(appdata, "fnm", "node-versions", "*", "installation")):
             dirs.extend(_glob.glob(pat))
+        dirs.extend(sorted(_glob.glob(os.path.join(nvm_home, "v*")), reverse=True))
     except Exception:
         pass
     uniq = []
+    seen = set()
     for d in dirs:
         d = str(d).strip().strip('"')
-        if d and d not in uniq:
+        key = d.lower()
+        if d and key not in seen:
+            seen.add(key)
             uniq.append(d)
     _CLI_DIRS_CACHE = uniq
     return list(uniq)
 
 
-def _env_with_cli_path(env):
+def _env_with_cli_path(env, dirs=None):
     """把常见 CLI 安装目录补进子进程 PATH 头部（内嵌 PowerShell 继承该环境）。"""
     cur = env.get("PATH") or env.get("Path") or ""
     parts = [p for p in cur.split(os.pathsep) if p]
     low = {p.lower() for p in parts}
-    prepend = [d for d in _extra_cli_dirs() if d.lower() not in low]
+    all_dirs = _extra_cli_dirs() if dirs is None else dirs
+    prepend = [d for d in all_dirs if d.lower() not in low]
     if prepend:
         val = os.pathsep.join(prepend + parts)
-        env["PATH"] = val
-        env["Path"] = val
+    else:
+        val = cur
+    env["PATH"] = val
+    env["Path"] = val
     return env
+
+
+_CLI_EXE_EXTS = (".exe", ".cmd", ".bat", ".com")
+
+
+def _resolve_cli_exe(name, env=None):
+    """在补全后的 PATH 及各常见目录里定位 CLI 可执行文件，返回绝对路径；找不到返回 None。
+    第一次没找到会刷新目录缓存再试一次，覆盖「程序启动后才装/才改 PATH」的情况。"""
+    import shutil
+    base_env = dict(os.environ) if env is None else dict(env)
+    for attempt in (0, 1):
+        dirs = _extra_cli_dirs(refresh=(attempt == 1))
+        search_env = _env_with_cli_path(dict(base_env), dirs=dirs)
+        search_path = search_env.get("PATH") or search_env.get("Path") or ""
+        try:
+            p = shutil.which(name, path=search_path)
+        except Exception:
+            p = None
+        if p and os.path.isfile(p):
+            return p
+        seen = set()
+        for d in search_path.split(os.pathsep):
+            d = str(d).strip().strip('"')
+            key = d.lower()
+            if not d or key in seen:
+                continue
+            seen.add(key)
+            try:
+                for ext in _CLI_EXE_EXTS:
+                    cand = os.path.join(d, name + ext)
+                    if os.path.isfile(cand):
+                        return cand
+            except OSError:
+                continue
+    return None
+
+
+def _ps_quote(s):
+    """PowerShell 单引号字符串字面量（' → ''）。"""
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def _ps_cli_branch(name, args, env, not_found_msg):
+    """生成在 PowerShell 中运行 CLI 的命令片段：
+    能解析出绝对路径就直接调用（不依赖子进程 PATH / profile），否则回退 Get-Command。"""
+    exe = _resolve_cli_exe(name, env)
+    if exe:
+        inv = "& " + _ps_quote(exe) + ((" " + args) if args else "")
+        return inv, True
+    inv = "& " + name + ((" " + args) if args else "")
+    branch = ("if (Get-Command " + name + " -ErrorAction SilentlyContinue) { "
+              + inv + " } else { Write-Host " + _ps_quote(not_found_msg) + "; "
+              "Write-Host '[提示] 未在 PATH 中找到 " + name + "，可在本窗口运行 where.exe "
+              + name + " 检查安装目录' }")
+    return branch, False
 
 
 def _app_dir():
@@ -861,6 +955,18 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_hover_close_job = None
         self._ps_relayout_job = None
         self._ps_last_layout = None
+        # 固定放大（主从布局）：默认始终均匀网格；点「📌 固定放大」后锁定主从布局
+        self._ps_pinned = False
+        self._ps_zoom_idx = None
+        self._ps_zoom_slots = []
+        self._ps_zoom_last_idx = None
+        self._ps_pin_hover_job = None
+        self._ps_pin_hover_card = None
+        self._ps_pin_hover_since = 0.0
+        self._ps_pin_hover_suppress = None
+        # 右键菜单弹出期间冻结悬停切换
+        self._ps_menu_open = False
+        self._ps_popup_menu = None
         # 本目录同步按钮（Syncthing REST API，绿=已同步到所有电脑 / 红=有电脑未同步）
         self._dir_sync_btn = None
         self._dir_sync_job = None            # 轮询 after 句柄
@@ -968,6 +1074,9 @@ class PowerShellTerminalApp(tk.Tk):
         if isinstance(ps_font_face, str):
             self._ps_font_face = ps_font_face.strip()
         self._ps_claude_in_wt = bool(data.get("powershell_claude_in_wt", False))
+        pz = data.get("powershell_terminal_pinned", False)
+        if isinstance(pz, bool):
+            self._ps_pinned = pz
 
     def _save_config(self):
         try:
@@ -996,6 +1105,7 @@ class PowerShellTerminalApp(tk.Tk):
                 "powershell_terminal_target_cols": getattr(self, "_ps_target_cols", 0),
                 "powershell_terminal_font_face": getattr(self, "_ps_font_face", ""),
                 "powershell_claude_in_wt": bool(getattr(self, "_ps_claude_in_wt", False)),
+                "powershell_terminal_pinned": bool(getattr(self, "_ps_pinned", False)),
             })
             tmp = self._config_file + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -1033,6 +1143,12 @@ class PowerShellTerminalApp(tk.Tk):
             font=("Microsoft YaHei UI", 8, "bold"), padx=10, pady=2,
             cursor="hand2")
         self._dir_sync_btn.pack(side=tk.LEFT, padx=(12, 0))
+        self._ps_pin_btn = RoundedButton(
+            bar, text="📌 固定放大", bg=ENTRY, fg="white", relief=tk.FLAT,
+            font=("Microsoft YaHei UI", 8), padx=8, cursor="hand2",
+            command=self._ps_toggle_pin)
+        self._ps_pin_btn.pack(side=tk.LEFT, padx=(8, 0))
+        self._ps_refresh_pin_btn()
         self._ps_bg_var = tk.StringVar(value=getattr(self, "_ps_bg", "auto"))
         self._ps_bg_btn = RoundedButton(
             bar, text="🎨 背景", bg=ENTRY, fg="white", relief=tk.FLAT,
@@ -1090,6 +1206,7 @@ class PowerShellTerminalApp(tk.Tk):
         self._ps_matrix_schedule(self._PS_MATRIX_IDLE_MS)
         self._ps_buffer_guard_schedule()
         self._ps_marker_schedule()
+        self._ps_pin_hover_schedule()
         self.after(300, lambda: self._ps_start(0))
         self._dir_sync_start()
 
@@ -1897,7 +2014,7 @@ class PowerShellTerminalApp(tk.Tk):
         matrix.bind("<Configure>",
                     lambda e, i=idx: self._ps_matrix_resize(i, e.width, e.height))
         t = {"cell": cell, "note_label": note, "path_label": path_lbl,
-             "light": light, "matrix": matrix,
+             "light": light, "matrix": matrix, "hdr": hdr, "edit_btn": edit_b,
              "matrix_active": False, "matrix_dismissed": False,
              "matrix_cols": None, "matrix_geom": None,
              "left_rail": left_rail, "right_rail": right_rail,
@@ -1910,6 +2027,7 @@ class PowerShellTerminalApp(tk.Tk):
              "orig_parent": None, "orig_style": None, "orig_exstyle": None,
              "status": "未启动", "started": False, "font_size": None,
              "agent": "", "hook_state": ""}
+        hdr.bind("<Configure>", lambda e, i=idx: self._ps_on_hdr_resize(i))
         host.bind("<Configure>", lambda e, i=idx: self._ps_on_resize(i))
         host.bind("<Button-1>", lambda e, i=idx: self._ps_select_focus(i))
         self._ps_refresh_note_text(t, idx)
@@ -2228,10 +2346,21 @@ class PowerShellTerminalApp(tk.Tk):
                          command=lambda: self._ps_set_light(idx, "ongoing"))
         menu.add_separator()
         menu.add_command(label="⚪ 无状态", command=lambda: self._ps_set_light(idx, ""))
+        self._ps_freeze_menu(menu)
         try:
             menu.tk_popup(event.x_root, event.y_root)
+        except Exception:
+            self._ps_unfreeze_menu(menu)
         finally:
-            menu.grab_release()
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+            try:
+                if not menu.winfo_ismapped():
+                    self._ps_unfreeze_menu(menu)
+            except Exception:
+                self._ps_unfreeze_menu(menu)
 
     def _ps_light_schedule(self):
         try:
@@ -2534,6 +2663,9 @@ export const BjzyTermState = async () => {
         """把 idx 设为激活终端并立即抢焦点（点击终端区域用，不重设尺寸避免抖动）。"""
         if idx < 0 or idx >= self._ps_count:
             return
+        if (getattr(self, "_ps_pinned", False) and self._ps_count >= 2
+                and idx != getattr(self, "_ps_zoom_idx", None)):
+            self._ps_enter_pin_zoom(idx)
         self._ps_active = idx
         self._ps_refresh_term_buttons()
         t = self._ps_term()
@@ -3289,17 +3421,129 @@ export const BjzyTermState = async () => {
         except Exception:
             pass
 
+    def _ps_fit_header_text(self, idx, t=None):
+        """按卡片实际像素宽度截断备注/路径文字（与 Linux 版一致）。
+        长文字若不截断，会撑大 grid 列的最小请求宽度 → 终端数量多时内容溢出/挤压。"""
+        t = t or self._ps_term(idx)
+        if not t:
+            return
+        note = t.get("note_label")
+        path_lbl = t.get("path_label")
+        hdr = t.get("hdr")
+        try:
+            raw_note = self._ps_notes[idx].strip()
+        except (IndexError, AttributeError):
+            raw_note = ""
+        try:
+            raw_path = self._ps_paths[idx].strip()
+        except (IndexError, AttributeError):
+            raw_path = ""
+        note_full = ("🔖 " + raw_note) if raw_note else "✎ 点此添加备注"
+        path_full = ("📁 " + self._ps_short_path_label(raw_path, self._PS_PATH_DISPLAY_MAX)
+                     if raw_path else "📁 双击选择路径")
+        inner = 0
+        try:
+            inner = int(hdr.winfo_width()) if hdr is not None else 0
+            if inner < 60:
+                inner = int(t["cell"].winfo_width()) - 12
+        except Exception:
+            inner = 0
+        if not note or not path_lbl or not hdr or inner < 80:
+            # 尚未布局（建卡片阶段）：先按固定上限显示，布局后 Configure 再精修
+            if note:
+                note.config(text=note_full, fg=TEXT if raw_note else DIM)
+            if path_lbl:
+                path_lbl.config(text=path_full,
+                                fg="#6fb3ff" if raw_path else DIM)
+            return
+        try:
+            import tkinter.font as tkfont
+            fonts = t.get("_hdr_fonts")
+            if fonts is None:
+                fonts = (tkfont.Font(font=note.cget("font")),
+                         tkfont.Font(font=path_lbl.cget("font")))
+                t["_hdr_fonts"] = fonts
+            nf, pf = fonts
+            fixed = 0
+            for ch in hdr.winfo_children():
+                if ch in (note, path_lbl):
+                    continue
+                fixed += int(ch.winfo_reqwidth())
+            # 灯/图标按钮/✎/路径标签的 pack padx 合计 ≈ 22
+            avail = max(16, inner - fixed - 22)
+
+            def _ellipsis(font, text, cap):
+                if font.measure(text) <= cap:
+                    return text
+                lo, hi = 0, len(text)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if font.measure(text[:mid].rstrip() + "…") <= cap:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                return (text[:lo].rstrip() + "…") if lo > 0 else "…"
+
+            # 备注最多占 35% 可用宽度；路径用剩余宽度按像素截断
+            note_cap = max(nf.measure("✎"), int(avail * 0.35))
+            note_txt = _ellipsis(nf, note_full, note_cap)
+            path_avail = max(pf.measure("📁"),
+                             avail - nf.measure(note_txt) - 6)
+            if raw_path:
+                path_txt = "📁"
+                for units in range(self._PS_PATH_DISPLAY_MAX, 0, -1):
+                    cand = "📁 " + self._ps_short_path_label(raw_path, units)
+                    if pf.measure(cand) <= path_avail:
+                        path_txt = cand
+                        break
+            else:
+                path_txt = "📁"
+                for cand in ("📁 双击选择路径", "📁 选择路径", "📁"):
+                    if pf.measure(cand) <= path_avail:
+                        path_txt = cand
+                        break
+        except Exception:
+            note_txt, path_txt = note_full, path_full
+        if str(note.cget("text")) != note_txt:
+            note.config(text=note_txt, fg=TEXT if raw_note else DIM)
+        if str(path_lbl.cget("text")) != path_txt:
+            path_lbl.config(text=path_txt, fg="#6fb3ff" if raw_path else DIM)
+
+    def _ps_on_hdr_resize(self, idx):
+        """标题行宽度变化 → 防抖后按新宽度重截断备注/路径。"""
+        t = self._ps_term(idx)
+        if not t:
+            return
+        job = t.get("hdr_job")
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        def _run():
+            t["hdr_job"] = None
+            try:
+                self._ps_fit_header_text(idx, t)
+            except Exception:
+                pass
+        try:
+            t["hdr_job"] = self.after(20, _run)
+        except Exception:
+            t["hdr_job"] = None
+
+    def _ps_refresh_header_texts(self):
+        """布局/窗口尺寸变化后重刷所有可见终端标题行的备注与路径截断。"""
+        terms = getattr(self, "_ps_terminals", None) or []
+        n = min(max(1, min(12, int(getattr(self, "_ps_count", 1)))), len(terms))
+        for i in range(n):
+            try:
+                self._ps_fit_header_text(i)
+            except Exception:
+                pass
+
     def _ps_refresh_path_text(self, t, idx):
         """把终端 idx 的子项目路径显示到路径行（只显示末级文件夹名；空路径显示提示）。"""
-        try:
-            path = self._ps_paths[idx].strip()
-        except (IndexError, AttributeError):
-            path = ""
-        if path:
-            shown = self._ps_short_path_label(path, self._PS_PATH_DISPLAY_MAX)
-            t["path_label"].config(text="📁 " + shown, fg="#6fb3ff")
-        else:
-            t["path_label"].config(text="📁 双击选择路径", fg=DIM)
+        self._ps_fit_header_text(idx, t)
 
     def _ps_pick_project_path(self, idx):
         """选择该终端的子项目路径并持久化。"""
@@ -3346,17 +3590,39 @@ export const BjzyTermState = async () => {
     def _ps_path_menu(self, idx, event):
         """右键路径行：弹出终端右键菜单。"""
         menu = self._ps_build_term_menu(idx)
+        self._ps_freeze_menu(menu)
         try:
             menu.tk_popup(int(event.x_root), int(event.y_root))
+        except Exception:
+            self._ps_unfreeze_menu(menu)
         finally:
-            menu.grab_release()
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+            try:
+                if not menu.winfo_ismapped():
+                    self._ps_unfreeze_menu(menu)
+            except Exception:
+                self._ps_unfreeze_menu(menu)
 
     def _ps_term_menu_at(self, idx, x_root, y_root):
         menu = self._ps_build_term_menu(idx)
+        self._ps_freeze_menu(menu)
         try:
             menu.tk_popup(int(x_root), int(y_root))
+        except Exception:
+            self._ps_unfreeze_menu(menu)
         finally:
-            menu.grab_release()
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+            try:
+                if not menu.winfo_ismapped():
+                    self._ps_unfreeze_menu(menu)
+            except Exception:
+                self._ps_unfreeze_menu(menu)
 
     def _ps_clear_project_path(self, idx):
         t = self._ps_term(idx)
@@ -3437,29 +3703,38 @@ export const BjzyTermState = async () => {
             return str(s).replace("'", "''")
 
         # Windows Terminal 可能由已运行的进程托管新窗口，环境变量不一定透传：
-        # 把 BJZY_TERM_STATE 直接写进 PowerShell 命令里，确保 hooks 能找到状态文件。
+        # 把 BJZY_TERM_STATE 和完整 PATH 直接写进 PowerShell 命令里，
+        # 不依赖已运行 wt 进程的旧环境。
+        env = _env_with_cli_path(dict(os.environ))
+        # 先解析绝对路径（必要时会刷新目录缓存），再按最新目录拼 PATH
+        claude_exe = _resolve_cli_exe("claude", env)
+        if claude_exe:
+            env = _env_with_cli_path(dict(os.environ))
         parts = ["$env:BJZY_TERM_STATE = '" + _sq(sf) + "'"]
         # 运行 claude 的终端固定纯黑底浅色字（OSC 11/10 设置终端默认背景/前景）
         parts.append("try { [Console]::Write([char]27 + ']11;#000000' + [char]7"
                      " + [char]27 + ']10;#e9eaf5' + [char]7) } catch {}")
-        cli_dirs = _extra_cli_dirs()
-        if cli_dirs:
-            parts.append("$env:Path = '" + _sq(";".join(cli_dirs)) + ";' + $env:Path")
+        full_path = env.get("PATH") or env.get("Path") or ""
+        if full_path:
+            parts.append("$env:Path = '" + _sq(full_path) + ";' + $env:Path")
         parts.append("Set-Location -LiteralPath '" + _sq(path) + "'")
         if hset:
-            claude_inv = ("& claude --settings '" + _sq(hset)
-                          + "' --permission-mode auto")
+            claude_args = ("--settings '" + _sq(hset)
+                           + "' --permission-mode auto")
         else:
-            claude_inv = "& claude --permission-mode auto"
-        parts.append(
-            "if (Get-Command claude -ErrorAction SilentlyContinue) { "
-            + claude_inv + " } else { Write-Host "
-            "'[终端] 未找到 claude 命令，已进入项目目录，可手动运行 claude' }")
+            claude_args = "--permission-mode auto"
+        if claude_exe:
+            # 绝对路径已解析：直接调用，不依赖子进程 PATH/profile
+            parts.append("& " + _ps_quote(claude_exe) + " " + claude_args)
+        else:
+            branch, _ = _ps_cli_branch(
+                "claude", claude_args, env,
+                "[终端] 未找到 claude 命令，已进入项目目录，可手动运行 claude")
+            parts.append(branch)
         ps_cmd = "; ".join(parts)
         enc = base64.b64encode(ps_cmd.encode("utf-16-le")).decode("ascii")
         cmd = [wt, "-d", path, shell, "-NoLogo", "-NoExit",
                "-EncodedCommand", enc]
-        env = _env_with_cli_path(dict(os.environ))
         env["BJZY_TERM_STATE"] = sf
         try:
             subprocess.Popen(cmd, cwd=path, env=env)
@@ -3550,14 +3825,7 @@ export const BjzyTermState = async () => {
     def _ps_refresh_note_text(self, t, idx):
         """把终端 idx 的备注显示到其备注行（空备注显示为可点的提示文案）。
         直接传终端 dict t（而非按 idx 回查），避免列表推导建终端时 _ps_terminals 尚未赋值。"""
-        try:
-            text = self._ps_notes[idx].strip()
-        except (IndexError, AttributeError):
-            text = ""
-        if text:
-            t["note_label"].config(text="🔖 " + text, fg=TEXT)
-        else:
-            t["note_label"].config(text="✎ 点此添加备注", fg=DIM)
+        self._ps_fit_header_text(idx, t)
 
     def _ps_edit_note(self, idx):
         """点击备注行 → 弹窗编辑该终端的备注（说明它在跑什么工作）。"""
@@ -3620,6 +3888,8 @@ export const BjzyTermState = async () => {
     _PS_MIN_CARD_W = 340
     _PS_MIN_CELL_H = 200
     _PS_FALLBACK_WH = (1462, 760)
+    _PS_PIN_POLL_MS = 80      # 固定放大时悬停切换的指针轮询间隔
+    _PS_PIN_DWELL_MS = 150    # 鼠标停在右侧卡片上多久切换到左半放大
 
     def _ps_layout_for(self, n):
         """按终端数量 + 容器尺寸算最优 (cols, rows)：优先多列（少行 → 终端更高、显示更多行），
@@ -3650,6 +3920,22 @@ export const BjzyTermState = async () => {
         return best[1], best[2]
 
     def _ps_apply_layout(self):
+        """按当前模式排布：固定放大=主从布局（左半放大 + 右半缩略），否则原均匀网格。"""
+        n = self._ps_count
+        if getattr(self, "_ps_pinned", False) and n >= 2:
+            if (not isinstance(self._ps_zoom_idx, int)
+                    or not (0 <= self._ps_zoom_idx < n)):
+                zi = self._ps_pin_default_idx(n)
+                self._ps_zoom_idx = zi
+                self._ps_zoom_last_idx = zi
+                self._ps_zoom_slots = [i for i in range(n) if i != zi]
+            self._ps_apply_zoom_layout()
+        else:
+            self._ps_zoom_idx = None
+            self._ps_zoom_slots = []
+            self._ps_apply_normal_layout()
+
+    def _ps_apply_normal_layout(self):
         """按数量 + 容器尺寸把前 _ps_count 个终端平铺进网格，其余 grid_remove 隐藏
         （保留已运行进程）；最后一行不满时用 columnspan 拉伸填满（可整除时）。"""
         n = self._ps_count
@@ -3671,10 +3957,297 @@ export const BjzyTermState = async () => {
             r, c = divmod(i, cols)
             if r == rows - 1 and last_count < cols and cols % last_count == 0:
                 span = cols // last_count
-                t["cell"].grid(row=r, column=c * span, columnspan=span,
-                               sticky="nsew", padx=2, pady=2)
+                c = c * span
             else:
-                t["cell"].grid(row=r, column=c, sticky="nsew", padx=2, pady=2)
+                span = 1
+            t["cell"].grid(row=r, column=c, columnspan=span, rowspan=1,
+                           sticky="nsew", padx=2, pady=2)
+
+    def _ps_apply_zoom_layout(self):
+        """固定放大主从布局：左半（权重 2）放大窗全高，右半两列（权重 1）缩略。"""
+        if not getattr(self, "_ps_hosts_container", None) or not getattr(self, "_ps_terminals", None):
+            return
+        n = max(1, min(12, int(getattr(self, "_ps_count", 1))))
+        zi = self._ps_zoom_idx
+        if not isinstance(zi, int) or zi < 0 or zi >= n:
+            self._ps_zoom_idx = None
+            self._ps_zoom_slots = []
+            self._ps_apply_normal_layout()
+            return
+        slots = []
+        for i in (self._ps_zoom_slots or []):
+            if isinstance(i, int) and 0 <= i < n and i != zi and i not in slots:
+                slots.append(i)
+        for i in range(n):
+            if i != zi and i not in slots:
+                slots.append(i)
+        self._ps_zoom_slots = slots
+        right_n = len(slots)
+        right_cols = 2 if right_n >= 2 else 1
+        right_rows = max(1, (right_n + right_cols - 1) // right_cols)
+        for c in range(13):
+            self._ps_hosts_container.columnconfigure(c, weight=0, uniform="")
+            self._ps_hosts_container.rowconfigure(c, weight=0, uniform="")
+        if right_cols == 2:
+            self._ps_hosts_container.columnconfigure(0, weight=2, uniform="pszoomcol")
+            self._ps_hosts_container.columnconfigure(1, weight=1, uniform="pszoomcol")
+            self._ps_hosts_container.columnconfigure(2, weight=1, uniform="pszoomcol")
+        else:
+            self._ps_hosts_container.columnconfigure(0, weight=1, uniform="pszoomcol")
+            self._ps_hosts_container.columnconfigure(1, weight=1, uniform="pszoomcol")
+        for r in range(right_rows):
+            self._ps_hosts_container.rowconfigure(r, weight=1, uniform="pszoomrow")
+        last_single = (right_cols == 2 and right_n % 2 == 1)
+        for i, t in enumerate(self._ps_terminals):
+            if i >= n:
+                t["cell"].grid_remove()
+        zcell = self._ps_terminals[zi]["cell"]
+        zcell.grid(row=0, column=0, rowspan=right_rows, columnspan=1,
+                   sticky="nsew", padx=2, pady=2)
+        for s, ci in enumerate(slots):
+            ccell = self._ps_terminals[ci]["cell"]
+            r = s // right_cols
+            c = 1 + (s % right_cols)
+            span = 2 if (last_single and s == right_n - 1) else 1
+            ccell.grid(row=r, column=c, columnspan=span, rowspan=1,
+                       sticky="nsew", padx=2, pady=2)
+
+    # ── 固定放大（主从布局，仅点击「📌 固定放大」后生效）──
+
+    def _ps_refresh_pin_btn(self):
+        btn = getattr(self, "_ps_pin_btn", None)
+        if not btn:
+            return
+        try:
+            on = bool(getattr(self, "_ps_pinned", False))
+            btn.config(bg=ACCENT if on else ENTRY)
+        except Exception:
+            pass
+
+    def _ps_pin_default_idx(self, n):
+        """固定放大时若当前没有放大窗，优先当前激活终端，其次上次放大过的，最后第 1 个。"""
+        ai = getattr(self, "_ps_active", None)
+        if isinstance(ai, int) and 0 <= ai < n:
+            return ai
+        li = getattr(self, "_ps_zoom_last_idx", None)
+        if isinstance(li, int) and 0 <= li < n:
+            return li
+        return 0
+
+    def _ps_reset_pin_hover_tracking(self):
+        self._ps_pin_hover_card = None
+        self._ps_pin_hover_since = 0.0
+        self._ps_pin_hover_suppress = None
+
+    def _ps_toggle_pin(self):
+        self._ps_pinned = not bool(getattr(self, "_ps_pinned", False))
+        self._ps_refresh_pin_btn()
+        n = max(1, min(12, int(getattr(self, "_ps_count", 1))))
+        if self._ps_pinned:
+            if n >= 2:
+                if (not isinstance(self._ps_zoom_idx, int)
+                        or not (0 <= self._ps_zoom_idx < n)):
+                    zi = self._ps_pin_default_idx(n)
+                    self._ps_zoom_idx = zi
+                    self._ps_zoom_last_idx = zi
+                    self._ps_zoom_slots = [i for i in range(n) if i != zi]
+                self._ps_apply_layout()
+                self.after(50, self._ps_resize_visible)
+                self._ps_set_status(
+                    "📌 固定放大已开启：一个终端占左半放大、其余缩略在右侧，"
+                    "悬停右侧卡片可切换；再点按钮恢复均匀网格")
+            else:
+                self._ps_set_status("📌 固定放大已开启：至少需要 2 个终端后生效")
+        else:
+            self._ps_zoom_idx = None
+            self._ps_zoom_slots = []
+            self._ps_reset_pin_hover_tracking()
+            self._ps_apply_layout()
+            self.after(50, self._ps_resize_visible)
+            self._ps_set_status("📌 固定放大已关闭：恢复均匀网格排布")
+        self._save_config()
+
+    def _ps_freeze_menu(self, menu):
+        """菜单弹出期间冻结悬停切换：菜单是独立窗口，避免指针落在菜单上误触发切换"""
+        self._ps_menu_open = True
+        self._ps_popup_menu = menu
+        def _unfreeze(_e=None):
+            self._ps_unfreeze_menu(menu)
+        try:
+            menu.bind("<Unmap>", _unfreeze, add="+")
+            menu.bind("<Destroy>", _unfreeze, add="+")
+        except Exception:
+            pass
+
+    def _ps_unfreeze_menu(self, menu=None):
+        cur = getattr(self, "_ps_popup_menu", None)
+        if menu is None or cur is menu:
+            self._ps_menu_open = False
+            self._ps_popup_menu = None
+
+    def _ps_pin_hover_schedule(self):
+        job = getattr(self, "_ps_pin_hover_job", None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._ps_pin_hover_job = None
+        try:
+            self._ps_pin_hover_job = self.after(self._PS_PIN_POLL_MS,
+                                                self._ps_pin_hover_tick)
+        except Exception:
+            self._ps_pin_hover_job = None
+
+    def _ps_pin_hover_tick(self):
+        self._ps_pin_hover_job = None
+        try:
+            self._ps_pin_hover_step()
+        except Exception:
+            pass
+        self._ps_pin_hover_schedule()
+
+    def _ps_app_foreground(self):
+        """主窗口是否前台（用于悬停切换时不误操作被其他窗口盖住的区域）。"""
+        try:
+            top = getattr(self, "_ps_toplevel_hwnd", None)
+            if top:
+                return int(self._get_user32().GetForegroundWindow() or 0) == int(top)
+        except Exception:
+            pass
+        return True
+
+    def _ps_container_rect_contains(self, px, py):
+        try:
+            c = self._ps_hosts_container
+            if not c.winfo_ismapped():
+                return False
+            x, y = c.winfo_rootx(), c.winfo_rooty()
+            w, h = c.winfo_width(), c.winfo_height()
+            return x <= px < x + w and y <= py < y + h
+        except Exception:
+            return False
+
+    def _ps_cell_at_screen_pos(self, px, py, n=None):
+        if n is None:
+            n = min(int(getattr(self, "_ps_count", 1)), len(self._ps_terminals))
+        terms = getattr(self, "_ps_terminals", None) or []
+        for i in range(min(n, len(terms))):
+            cell = terms[i].get("cell")
+            try:
+                if not cell.winfo_ismapped():
+                    continue
+                x, y = cell.winfo_rootx(), cell.winfo_rooty()
+                w, h = cell.winfo_width(), cell.winfo_height()
+            except Exception:
+                continue
+            if x <= px < x + w and y <= py < y + h:
+                return i
+        return None
+
+    def _ps_pin_hover_step(self):
+        if not getattr(self, "_ps_terminals", None) or not getattr(self, "_ps_hosts_container", None):
+            return
+        n = max(1, min(12, int(getattr(self, "_ps_count", 1))))
+        if (not getattr(self, "_ps_pinned", False) or n < 2
+                or not getattr(self, "_ps_tab_active", True)):
+            self._ps_reset_pin_hover_tracking()
+            return
+        if getattr(self, "_ps_menu_open", False):
+            # 右键菜单弹出期间冻结悬停切换
+            self._ps_pin_hover_card = None
+            self._ps_pin_hover_since = 0.0
+            return
+        if (not isinstance(getattr(self, "_ps_zoom_idx", None), int)
+                or not (0 <= self._ps_zoom_idx < n)):
+            # 固定模式下始终保证有一个放大窗（启动/改数量后自动补上）
+            self._ps_apply_layout()
+            self.after(50, self._ps_resize_visible)
+            self._ps_reset_pin_hover_tracking()
+            return
+        try:
+            px, py = self.winfo_pointerxy()
+        except Exception:
+            return
+        now = time.monotonic()
+        if (not self._ps_container_rect_contains(px, py)
+                or not self._ps_app_foreground()):
+            # 固定放大：鼠标离开终端区域/窗口不在前台也不恢复，只是不触发切换
+            self._ps_pin_hover_card = None
+            self._ps_pin_hover_since = 0.0
+            return
+        idx = self._ps_cell_at_screen_pos(px, py, n)
+        # 刚切换后指针原地落在换过来的卡片上：须先移开，避免来回抖动切换
+        if self._ps_pin_hover_suppress is not None:
+            if idx == self._ps_pin_hover_suppress:
+                self._ps_pin_hover_since = 0.0
+                return
+            self._ps_pin_hover_suppress = None
+        if idx is None:
+            self._ps_pin_hover_card = None
+            self._ps_pin_hover_since = 0.0
+            return
+        if idx != self._ps_pin_hover_card:
+            self._ps_pin_hover_card = idx
+            self._ps_pin_hover_since = now
+            return
+        if (now - self._ps_pin_hover_since) * 1000.0 < self._PS_PIN_DWELL_MS:
+            return
+        if idx == self._ps_zoom_idx:
+            return
+        self._ps_enter_pin_zoom(idx)
+
+    def _ps_enter_pin_zoom(self, idx):
+        n = max(1, min(12, int(getattr(self, "_ps_count", 1))))
+        if idx is None or idx < 0 or idx >= n:
+            return
+        cur = self._ps_zoom_idx
+        if cur is None:
+            slots = [i for i in range(n) if i != idx]
+        else:
+            if idx == cur:
+                return
+            old = list(self._ps_zoom_slots or [])
+            slots = [cur if x == idx else x for x in old if x != cur]
+            if idx not in old:
+                slots = [i for i in range(n) if i != idx]
+        self._ps_zoom_idx = idx
+        self._ps_zoom_last_idx = idx
+        self._ps_zoom_slots = slots
+        self._ps_apply_zoom_layout()
+        self._ps_active = idx
+        try:
+            self._ps_refresh_term_buttons()
+        except Exception:
+            pass
+        t = self._ps_term(idx)
+        if t:
+            try:
+                self._ps_status_var.set(t["status"])
+            except Exception:
+                pass
+        try:
+            self._ps_hosts_container.update_idletasks()
+        except Exception:
+            pass
+        try:
+            px, py = self.winfo_pointerxy()
+            under = self._ps_cell_at_screen_pos(px, py, n)
+        except Exception:
+            under = None
+        self._ps_pin_hover_card = under
+        self._ps_pin_hover_since = 0.0
+        self._ps_pin_hover_suppress = under if (under is not None and under != idx) else None
+        # 放大窗即当前操作对象：程序在前台且控制台已嵌入时把键盘焦点交给它
+        try:
+            if self._ps_app_foreground() and t and t.get("hwnd"):
+                self._ps_activate(idx)
+        except Exception:
+            pass
+        try:
+            self.after(50, self._ps_resize_visible)
+        except Exception:
+            pass
 
     def _ps_on_hosts_resize(self, event=None):
         """容器尺寸变化 → 防抖后重算最优行列并应用（窗口拉伸自动换布局）。"""
@@ -3689,13 +4262,30 @@ export const BjzyTermState = async () => {
         self._ps_relayout_job = None
         if not self._ps_terminals:
             return
+        if (getattr(self, "_ps_pinned", False)
+                and isinstance(getattr(self, "_ps_zoom_idx", None), int)):
+            # 固定放大中：保持主从布局（列/行权重自适应容器尺寸）
+            return
         cols, rows = self._ps_layout_for(self._ps_count)
         if (cols, rows) != getattr(self, "_ps_last_layout", None):
             self._ps_apply_layout()
             self.after(50, self._ps_resize_visible)
+        else:
+            # 行列数没变但窗口尺寸变了：终端宽度变了，标题文字也要按新宽度重截断
+            try:
+                self._ps_hosts_container.update_idletasks()
+            except Exception:
+                pass
+            self._ps_refresh_header_texts()
 
     def _ps_resize_visible(self):
         """重刷所有可见终端的控制台窗口尺寸（数量/布局变化后调用，含重新显示被隐藏的终端）。"""
+        # 先让 Tk 完成新布局的几何计算，再按新卡片宽度重截断标题文字
+        try:
+            self._ps_hosts_container.update_idletasks()
+        except Exception:
+            pass
+        self._ps_refresh_header_texts()
         for i in range(self._ps_count):
             t = self._ps_term(i)
             if t and t["started"] and t["hwnd"]:
@@ -3731,6 +4321,7 @@ export const BjzyTermState = async () => {
         self._ps_rebuild_term_buttons()
         self._ps_refresh_count_buttons()
         self._ps_apply_layout()
+        self._ps_reset_pin_hover_tracking()
         self._ps_refresh_term_buttons()
         # 布局变化后重刷各可见终端尺寸（重新显示被隐藏的终端也要撑满格子）
         self.after(50, self._ps_resize_visible)
@@ -3743,6 +4334,9 @@ export const BjzyTermState = async () => {
         """切换/聚焦终端：未启动则惰性启动，已启动则刷尺寸+抢焦点。"""
         if idx < 0 or idx >= self._ps_count:
             return
+        if (getattr(self, "_ps_pinned", False) and self._ps_count >= 2
+                and idx != getattr(self, "_ps_zoom_idx", None)):
+            self._ps_enter_pin_zoom(idx)
         self._ps_active = idx
         self._ps_refresh_term_buttons()
         t = self._ps_term()
@@ -3856,44 +4450,46 @@ export const BjzyTermState = async () => {
             hset = self._ps_hook_settings_path(idx)
             if hset:
                 hset_esc = hset.replace("'", "''")
-                claude_inv = "& claude --settings '" + hset_esc + "' --permission-mode auto"
+                claude_args = ("--settings '" + hset_esc
+                               + "' --permission-mode auto")
             else:
-                claude_inv = "& claude --permission-mode auto"
-            ps_cmd = ("Set-Location -LiteralPath '" + esc + "'; "
-                      "if (Get-Command claude -ErrorAction SilentlyContinue) { "
-                      + claude_inv + " } "
-                      "else { Write-Host '[终端] 未找到 claude 命令，已进入项目目录，可手动运行 claude' }")
+                claude_args = "--permission-mode auto"
+            branch, _ = _ps_cli_branch(
+                "claude", claude_args, env,
+                "[终端] 未找到 claude 命令，已进入项目目录，可手动运行 claude")
+            ps_cmd = "Set-Location -LiteralPath '" + esc + "'; " + branch
             cmd += ["-NoExit", "-Command", ps_cmd]
         elif agent == "codebuddy":
             esc = cwd.replace("'", "''")
             hset = self._ps_hook_settings_path(idx)
             if hset:
                 hset_esc = hset.replace("'", "''")
-                cb_inv = "& codebuddy --settings '" + hset_esc + "'"
+                cb_args = "--settings '" + hset_esc + "'"
             else:
-                cb_inv = "& codebuddy"
-            ps_cmd = ("Set-Location -LiteralPath '" + esc + "'; "
-                      "if (Get-Command codebuddy -ErrorAction SilentlyContinue) { "
-                      + cb_inv + " } "
-                      "else { Write-Host '[终端] 未找到 codebuddy 命令，已进入项目目录，可手动运行 codebuddy' }")
+                cb_args = ""
+            branch, _ = _ps_cli_branch(
+                "codebuddy", cb_args, env,
+                "[终端] 未找到 codebuddy 命令，已进入项目目录，可手动运行 codebuddy")
+            ps_cmd = "Set-Location -LiteralPath '" + esc + "'; " + branch
             cmd += ["-NoExit", "-Command", ps_cmd]
         elif agent == "codex":
             esc = cwd.replace("'", "''")
             cx_args = self._ps_codex_hook_args()
             cx_argstr = " ".join("'" + str(a).replace("'", "''") + "'" for a in cx_args)
-            cx_inv = "& codex " + cx_argstr if cx_argstr else "& codex"
-            ps_cmd = ("Set-Location -LiteralPath '" + esc + "'; "
-                      "if (Get-Command codex -ErrorAction SilentlyContinue) { "
-                      + cx_inv + " } "
-                      "else { Write-Host '[终端] 未找到 codex 命令，已进入项目目录，可手动运行 codex' }")
+            branch, _ = _ps_cli_branch(
+                "codex", cx_argstr, env,
+                "[终端] 未找到 codex 命令，已进入项目目录，可手动运行 codex")
+            ps_cmd = "Set-Location -LiteralPath '" + esc + "'; " + branch
             cmd += ["-NoExit", "-Command", ps_cmd]
         elif agent:
             esc = cwd.replace("'", "''")
-            ps_cmd = ("Set-Location -LiteralPath '" + esc + "'; "
-                      "if (Get-Command " + agent + " -ErrorAction SilentlyContinue) { "
-                      "& " + agent + " } "
-                      "else { Write-Host '[终端] 未找到 " + agent + " 命令，已进入项目目录，可手动运行 " + agent + "' }")
+            branch, _ = _ps_cli_branch(
+                agent, "", env,
+                "[终端] 未找到 " + agent + " 命令，已进入项目目录，可手动运行 " + agent)
+            ps_cmd = "Set-Location -LiteralPath '" + esc + "'; " + branch
             cmd += ["-NoExit", "-Command", ps_cmd]
+        # 解析过程中若刷新了目录缓存，把最新目录补进子进程环境
+        env = _env_with_cli_path(env)
         try:
             t["process"] = subprocess.Popen(
                 cmd, cwd=cwd, creationflags=CREATE_NEW_CONSOLE, env=env)
@@ -4034,15 +4630,73 @@ export const BjzyTermState = async () => {
                     return
                 SWP_NOZORDER = 0x0004
                 SWP_NOACTIVATE = 0x0010
+                # 先按宿主像素尺寸放好 conhost 窗口，再延迟一点同步控制台字符网格：
+                # SetWindowPos 触发的 conhost 自身 WM_SIZE 是异步的，若在同一拍立刻
+                # SetConsoleWindowInfo，conhost 随后处理 WM_SIZE 会把字符网格改回旧宽 →
+                # 长行溢出/换行宽度错乱。延迟 25ms 再对齐并二次收像素窗口。
                 user32.SetWindowPos(t["hwnd"], 0, 0, 0, w, h,
                                     SWP_NOZORDER | SWP_NOACTIVATE)
-                self._ps_fit_buffer(idx)
-                # SetConsoleWindowInfo 会让 conhost 自改像素窗口「漂移」出宿主；再收一次
-                # 像素尺寸拉回宿主（SetWindowPos 不改 srWindow，不会抵消上面的同步）。
-                user32.SetWindowPos(t["hwnd"], 0, 0, 0, w, h,
-                                    SWP_NOZORDER | SWP_NOACTIVATE)
+                self._ps_schedule_fit(idx, 25)
         except Exception:
             pass
+
+    def _ps_cell_size(self, k32, hout, font):
+        """控制台字符单元实际像素宽高 (cw, ch)。"""
+        try:
+            fs = k32.GetConsoleFontSize(hout, int(getattr(font, "nFont", 0)))
+            cw, ch = int(fs.X), int(fs.Y)
+            if cw > 0 and ch > 0:
+                return cw, ch
+        except Exception:
+            pass
+        cw = int(font.dwFontSize.X) or max(1, int(font.dwFontSize.Y) // 2) or 8
+        ch = int(font.dwFontSize.Y) or 16
+        return cw, ch
+
+    def _ps_pin_console_pixels(self, idx):
+        """把 conhost 像素窗口重新贴到宿主 Frame 的 client 区域（防 SetConsoleWindowInfo
+        让 conhost 自改窗口尺寸「漂移」出宿主）。"""
+        t = self._ps_term(idx)
+        if not t or not t.get("hwnd") or not t.get("host_hwnd"):
+            return
+        user32 = self._get_user32()
+        try:
+            fr = wintypes.RECT()
+            user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr))
+            w = fr.right - fr.left
+            h = fr.bottom - fr.top
+            if w > 10 and h > 10:
+                user32.SetWindowPos(t["hwnd"], 0, 0, 0, w, h,
+                                    0x0004 | 0x0010)  # SWP_NOZORDER | SWP_NOACTIVATE
+        except Exception:
+            pass
+
+    def _ps_schedule_fit(self, idx, delay=25):
+        """防抖后做一次「贴像素窗口 → 同步缓冲 → 再贴像素窗口」。
+        同一终端短时间内多次触发只跑最后一次，避免拖拽窗口时反复 AttachConsole。"""
+        t = self._ps_term(idx)
+        if not t:
+            return
+        job = t.get("fit_job")
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        def _run():
+            t["fit_job"] = None
+            if not t.get("hwnd"):
+                return
+            try:
+                self._ps_pin_console_pixels(idx)
+                self._ps_fit_buffer(idx)
+                self._ps_pin_console_pixels(idx)
+            except Exception:
+                pass
+        try:
+            t["fit_job"] = self.after(max(0, int(delay)), _run)
+        except Exception:
+            t["fit_job"] = None
 
     def _ps_fit_buffer(self, idx):
         """同步 conhost 可见窗口(srWindow)与屏幕缓冲到宿主 Frame 的实际像素尺寸。
@@ -4060,20 +4714,21 @@ export const BjzyTermState = async () => {
             hin, hout = self._ps_attach_console(idx)
             if not hout:
                 return
-            # 实际字体单元宽高（读回解析后的值，非设置时的 X=0/Y=size）
+            # 实际字体单元宽高：优先 GetConsoleFontSize 读真实像素格宽（TrueType 字体
+            # GetCurrentConsoleFontEx.dwFontSize.X 常为 0，用 Y//2 只是猜测，猜大/猜小
+            # 1~2px 会让算出的列数偏差 2~3 列 → 渲染宽度与窗口对不上）。
             font = _CONSOLE_FONT_INFOEX()
             font.cbSize = ctypes.sizeof(_CONSOLE_FONT_INFOEX)
             if not k32.GetCurrentConsoleFontEx(hout, False, ctypes.byref(font)):
                 return
-            cw = int(font.dwFontSize.X) or max(1, int(font.dwFontSize.Y) // 2) or 8
-            ch = int(font.dwFontSize.Y) or 16
+            cw, ch = self._ps_cell_size(k32, hout, font)
             fr = wintypes.RECT()
             user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr))
             client_w = fr.right - fr.left
             client_h = fr.bottom - fr.top
             if client_w <= 0 or client_h <= 0:
                 return
-            # 优先用 conhost 自身的 client 尺寸（已排除竖向滚动条）算列/行；
+            # 优先用 conhost 自身的 client 尺寸（已排除滚动条）算列/行；
             # 旧代码用「宿主宽 - 猜测的17px滚动条」在滚动条实际宽度/缩放取整不一致时
             # 会多算 1 列：SetConsoleWindowInfo 后 conhost 又扩回该列 → 缩缓冲失败并
             # 每秒循环报「缩缓冲宽失败/缓冲宽未同步」。SetWindowPos 已同步生效（历史
@@ -4081,12 +4736,15 @@ export const BjzyTermState = async () => {
             cr = wintypes.RECT()
             user32.GetClientRect(t["hwnd"], ctypes.byref(cr))
             cc_w = cr.right - cr.left
+            cc_h = cr.bottom - cr.top
             if cc_w > 0:
                 cols = max(1, cc_w // cw)
             else:
                 vscroll = user32.GetSystemMetrics(2) or 17  # SM_CXVSCROLL
                 cols = max(1, max(1, client_w - vscroll) // cw)
-            rows = max(1, client_h // ch)
+            # 高度同样优先用 conhost client 高（水平滚动条出现时会占掉一行高度；
+            # 用宿主高度会多算 1 行 → SetConsoleWindowInfo 被拒）
+            rows = max(1, (cc_h if cc_h > 0 else client_h) // ch)
             csbi = _CONSOLE_SCREEN_BUFFER_INFO()
             if not k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(csbi)):
                 return
@@ -4200,7 +4858,26 @@ export const BjzyTermState = async () => {
             self._ps_detach_console()
 
     def _ps_on_resize(self, idx):
-        self._ps_resize(idx)
+        """宿主 Frame 尺寸变化 → 防抖后重排控制台（拖拽窗口时避免每像素都 AttachConsole）。"""
+        t = self._ps_term(idx)
+        if not t:
+            return
+        job = t.get("resize_job")
+        if job:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        def _run():
+            t["resize_job"] = None
+            try:
+                self._ps_resize(idx)
+            except Exception:
+                pass
+        try:
+            t["resize_job"] = self.after(30, _run)
+        except Exception:
+            t["resize_job"] = None
 
     @staticmethod
     def _ps_fit_warn(t, key, msg):
@@ -4215,14 +4892,15 @@ export const BjzyTermState = async () => {
 
     def _ps_buffer_guard_schedule(self):
         try:
-            self._ps_buffer_guard_job = self.after(1000, self._ps_buffer_guard_tick)
+            self._ps_buffer_guard_job = self.after(500, self._ps_buffer_guard_tick)
         except Exception:
             pass
 
     def _ps_buffer_guard_tick(self):
-        """每 1s 巡检可见终端的 conhost 缓冲区宽度是否仍等于宿主列数；
-        被 claude/PowerShell 或异步窗口变化改宽时重新 _ps_fit_buffer 并拉回像素窗口，
-        防止长行不换行溢出到右侧被相邻终端盖住（xterm 的换行由可见宽度决定）。"""
+        """每 0.5s 巡检可见终端的 conhost 缓冲区宽/可见高是否仍等于宿主列/行数；
+        被 claude/PowerShell 或异步窗口变化改宽改高时重新对齐并拉回像素窗口，
+        防止长行不换行溢出到右侧被相邻终端盖住、或底部空一片（xterm 的换行由
+        可见宽度决定，Windows 经典控制台必须手动把 dwSize/srWindow 对齐）。"""
         self._ps_buffer_guard_job = None
         try:
             if getattr(self, "_ps_tab_active", False):
@@ -4232,7 +4910,14 @@ export const BjzyTermState = async () => {
                     t = self._ps_term(i)
                     if not t or not t.get("started") or not t.get("hwnd"):
                         continue
+                    if t.get("fit_job") or t.get("resize_job"):
+                        continue  # 正在防抖重排，别跟它抢
                     if not user32.IsWindow(t["hwnd"]):
+                        continue
+                    try:
+                        if not t["host_frame"].winfo_ismapped():
+                            continue  # 数量减少后隐藏的终端不用巡检
+                    except Exception:
                         continue
                     need_fit = False
                     hin = hout = None
@@ -4244,33 +4929,42 @@ export const BjzyTermState = async () => {
                         font.cbSize = ctypes.sizeof(_CONSOLE_FONT_INFOEX)
                         if not k32.GetCurrentConsoleFontEx(hout, False, ctypes.byref(font)):
                             continue
-                        cw = int(font.dwFontSize.X) or max(1, int(font.dwFontSize.Y) // 2) or 8
-                        # 与 _ps_fit_buffer 同口径：优先用 conhost 自身 client 宽（已扣除
-                        # 滚动条），读不到才回退宿主宽 - 17。
+                        cw, ch = self._ps_cell_size(k32, hout, font)
+                        # 与 _ps_fit_buffer 同口径：优先用 conhost 自身 client 尺寸
+                        # （已扣除滚动条），读不到才回退宿主。
                         cr = wintypes.RECT()
                         user32.GetClientRect(t["hwnd"], ctypes.byref(cr))
                         cc_w = cr.right - cr.left
+                        cc_h = cr.bottom - cr.top
+                        fr = wintypes.RECT()
+                        user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr))
+                        client_w = fr.right - fr.left
+                        client_h = fr.bottom - fr.top
                         if cc_w >= 20:
                             want_cols = max(1, cc_w // cw)
                         else:
-                            fr = wintypes.RECT()
-                            user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr))
-                            client_w = fr.right - fr.left
                             if client_w < 20:
                                 continue
                             vscroll = user32.GetSystemMetrics(2) or 17
                             want_cols = max(1, max(1, client_w - vscroll) // cw)
+                        want_rows = max(1, (cc_h if cc_h > 0 else client_h) // ch)
                         csbi = _CONSOLE_SCREEN_BUFFER_INFO()
                         if not k32.GetConsoleScreenBufferInfo(hout, ctypes.byref(csbi)):
                             continue
-                        # 与 _ps_fit_buffer 同口径：want_cols 也钳到窗口上限，否则
-                        # fit 已把缓冲收在上限、guard 仍拿未钳值比对 → 每秒误触发重 fit。
+                        # 与 _ps_fit_buffer 同口径：want_cols/rows 也钳到窗口上限，
+                        # 否则 fit 已收在上限、guard 仍拿未钳值比对 → 每秒误触发重 fit。
                         max_cols = int(csbi.dwMaximumWindowSize.X)
+                        max_rows = int(csbi.dwMaximumWindowSize.Y)
                         if max_cols > 0:
                             want_cols = min(want_cols, max_cols)
+                        if max_rows > 0:
+                            want_rows = min(want_rows, max_rows)
                         buf_w = int(csbi.dwSize.X)
                         win_w = int(csbi.srWindow.Right) - int(csbi.srWindow.Left) + 1
-                        if abs(buf_w - want_cols) > 1 or abs(win_w - want_cols) > 1:
+                        win_h = int(csbi.srWindow.Bottom) - int(csbi.srWindow.Top) + 1
+                        if (abs(buf_w - want_cols) > 1
+                                or abs(win_w - want_cols) > 1
+                                or abs(win_h - want_rows) > 1):
                             need_fit = True
                     finally:
                         if hin:
@@ -4279,14 +4973,9 @@ export const BjzyTermState = async () => {
                             k32.CloseHandle(hout)
                         self._ps_detach_console()
                     if need_fit:
+                        self._ps_pin_console_pixels(i)
                         self._ps_fit_buffer(i)
-                        fr2 = wintypes.RECT()
-                        user32.GetClientRect(t["host_hwnd"], ctypes.byref(fr2))
-                        w = fr2.right - fr2.left
-                        h = fr2.bottom - fr2.top
-                        if w > 10 and h > 10:
-                            user32.SetWindowPos(t["hwnd"], 0, 0, 0, w, h,
-                                                0x0004 | 0x0010)
+                        self._ps_pin_console_pixels(i)
         except Exception:
             pass
         self._ps_buffer_guard_schedule()
@@ -4364,6 +5053,8 @@ export const BjzyTermState = async () => {
         k32.GetCurrentConsoleFontEx.argtypes = [
             wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(_CONSOLE_FONT_INFOEX)]
         k32.GetCurrentConsoleFontEx.restype = wintypes.BOOL
+        k32.GetConsoleFontSize.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.GetConsoleFontSize.restype = _PS_COORD
         k32.WriteConsoleInputW.argtypes = [
             wintypes.HANDLE, ctypes.POINTER(_INPUT_RECORD), wintypes.DWORD,
             ctypes.POINTER(wintypes.DWORD)]
@@ -4614,12 +5305,23 @@ export const BjzyTermState = async () => {
         for val, name in self._PS_BG_PRESETS:
             menu.add_radiobutton(label=name, variable=self._ps_bg_var,
                                  value=val, command=self._ps_apply_bg)
+        self._ps_freeze_menu(menu)
         try:
             x = self._ps_bg_btn.winfo_rootx()
             y = self._ps_bg_btn.winfo_rooty() + self._ps_bg_btn.winfo_height()
             menu.tk_popup(x, y)
+        except Exception:
+            self._ps_unfreeze_menu(menu)
         finally:
-            menu.grab_release()
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+            try:
+                if not menu.winfo_ismapped():
+                    self._ps_unfreeze_menu(menu)
+            except Exception:
+                self._ps_unfreeze_menu(menu)
 
     def _ps_apply_font(self):
         """字体/字号设置变化后：强制重刷所有已启动终端（字体族也可能变了）。"""
@@ -5627,6 +6329,9 @@ export const BjzyTermState = async () => {
             hit = self._ps_terminal_hit_at(pt)
             if hit is None:
                 return
+            if (getattr(self, "_ps_pinned", False) and self._ps_count >= 2
+                    and hit != getattr(self, "_ps_zoom_idx", None)):
+                self._ps_enter_pin_zoom(hit)
             t = self._ps_term(hit)
             if hit != self._ps_active:
                 self._ps_active = hit
@@ -5687,11 +6392,21 @@ export const BjzyTermState = async () => {
                     fw = max(frame.winfo_width(), 1)
                     fh = max(frame.winfo_height(), 1)
                     if fx <= px <= fx + fw and fy <= py <= fy + fh:
+                        # 固定放大中：键盘焦点跟随左半放大窗，而不是鼠标下被换过来的小窗
+                        target = i
+                        zi = getattr(self, "_ps_zoom_idx", None)
+                        if (getattr(self, "_ps_pinned", False)
+                                and isinstance(zi, int)
+                                and 0 <= zi < len(self._ps_terminals)):
+                            target = zi
+                        tt = self._ps_terminals[target] if target < len(self._ps_terminals) else t
+                        if not tt or not tt["hwnd"] or not user32.IsWindow(tt["hwnd"]):
+                            break
                         # 焦点在别的线程/窗口时 GetFocus() 返回 0（falsy），说明控制台
                         # 已持焦点或焦点已移走；只有本线程某控件抢了焦点才需要抢回。
                         focused = user32.GetFocus()
-                        if focused and focused != t["hwnd"]:
-                            self._ps_activate(i)
+                        if focused and focused != tt["hwnd"]:
+                            self._ps_activate(target)
                         break
             except Exception:
                 pass
@@ -5800,6 +6515,13 @@ export const BjzyTermState = async () => {
             except Exception:
                 pass
             self._ps_marker_job = None
+        phjob = getattr(self, "_ps_pin_hover_job", None)
+        if phjob:
+            try:
+                self.after_cancel(phjob)
+            except Exception:
+                pass
+            self._ps_pin_hover_job = None
         try:
             self._ps_rail_hide_tip()
         except Exception:
